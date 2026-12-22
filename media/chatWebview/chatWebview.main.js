@@ -26,31 +26,35 @@ function focusPromptSoon() {
 form.addEventListener("submit", (event) => {
 	event.preventDefault();
 	const text = prompt.value;
-	if (!text.trim()) {
+	const images = getPendingPromptImages();
+	if (!text.trim() && images.length === 0) {
 		return;
 	}
-	recordPromptHistory(text);
-	if (!piProcessing && runSlashCommand(text)) {
+	if (text.trim()) {
+		recordPromptHistory(text);
+	}
+	if (!piProcessing && images.length === 0 && runSlashCommand(text)) {
 		return;
 	}
 	prompt.value = "";
+	clearPendingPromptImages();
 	autoResizePrompt();
 	updateSlashAutocomplete();
 	updateSubmitButton();
 	setFollowChatEnabled(true);
 	scrollToBottom(true);
 	if (piProcessing) {
-		logWebview("Steering prompt", { length: text.trim().length });
-		vscode.postMessage({ type: "steer", text });
+		logWebview("Steering prompt", { length: text.trim().length, images: images.length });
+		vscode.postMessage({ type: "steer", text, images });
 		return;
 	}
 	setProcessing(true);
-	logWebview("Submitting prompt", { length: text.trim().length, includeIdeContext: ideContextEnabled && !ideContext.classList.contains("hidden") });
-	vscode.postMessage({ type: "submit", text, includeIdeContext: ideContextEnabled && !ideContext.classList.contains("hidden") });
+	logWebview("Submitting prompt", { length: text.trim().length, images: images.length, includeIdeContext: ideContextEnabled && !ideContext.classList.contains("hidden") });
+	vscode.postMessage({ type: "submit", text, images, includeIdeContext: ideContextEnabled && !ideContext.classList.contains("hidden") });
 });
 
 submit.addEventListener("click", (event) => {
-	if (!piProcessing || prompt.value.trim()) {
+	if (!piProcessing || prompt.value.trim() || hasPendingPromptImages()) {
 		return;
 	}
 	event.preventDefault();
@@ -126,6 +130,8 @@ function showModal(message) {
 	modalConfirm.textContent = message.confirmLabel || "OK";
 	modalCancel.textContent = message.cancelLabel || "Cancel";
 	modalCancel.hidden = !message.cancelLabel;
+	modalAlternate.textContent = message.alternateLabel || "";
+	modalAlternate.hidden = !message.alternateLabel;
 	modalIcon.className = `modal-icon ${message.severity === "warning" || message.severity === "error" ? message.severity : ""}`.trim();
 	updateModalConfirmState();
 	modalBackdrop.classList.remove("hidden");
@@ -144,7 +150,7 @@ function respondToModal(action) {
 	} else {
 		vscode.postMessage({ type: "resetDialogResponse", requestId, action, selectedValue: modalSelect.value });
 	}
-	if (previousModalFocus && document.contains(previousModalFocus) && !previousModalFocus.classList.contains("reset-checkpoint-button")) {
+	if (previousModalFocus && document.contains(previousModalFocus) && !previousModalFocus.classList.contains("fork-prompt-button")) {
 		previousModalFocus.focus();
 	} else if (previousModalFocus) {
 		previousModalFocus.blur();
@@ -166,8 +172,19 @@ function setProcessing(isProcessing) {
 	updateSubmitButton();
 }
 
+function setPromptDraft(text, images) {
+	prompt.value = text;
+	clearPendingPromptImages();
+	addPendingPromptImages(images);
+	autoResizePrompt();
+	updateSlashAutocomplete();
+	updateSubmitButton();
+	focusPromptSoon();
+	window.setTimeout(() => prompt.setSelectionRange(prompt.value.length, prompt.value.length), 0);
+}
+
 function updateSubmitButton() {
-	const isStop = piProcessing && !prompt.value.trim();
+	const isStop = piProcessing && !prompt.value.trim() && !hasPendingPromptImages();
 	submit.classList.toggle("stop", isStop);
 	submit.setAttribute("aria-label", isStop ? "Stop Pi" : "Submit prompt");
 	submit.title = isStop ? "Stop Pi" : "Submit prompt";
@@ -287,6 +304,7 @@ newChat.addEventListener("click", () => {
 modalSelect.addEventListener("change", updateModalConfirmState);
 modalConfirm.addEventListener("click", () => respondToModal("confirm"));
 modalCancel.addEventListener("click", () => respondToModal("cancel"));
+modalAlternate.addEventListener("click", () => respondToModal("alternate"));
 modalBackdrop.addEventListener("click", (event) => {
 	if (event.target === modalBackdrop && !modalCancel.hidden) {
 		respondToModal("cancel");
@@ -362,12 +380,12 @@ function parseExtensionMessage(value) {
 		case "clearMessages":
 			return { type: value.type };
 		case "markdownSettings":
-			return { type: "markdownSettings", allowRawHtml: value.allowRawHtml === true };
+			return { type: "markdownSettings", allowRawHtml: value.allowRawHtml === true, allowRemoteImages: value.allowRemoteImages === true };
 		case "chatSettings":
 			return { type: "chatSettings", includeIdeContextByDefault: value.includeIdeContextByDefault === true };
 		case "resetDialog":
 			return typeof value.requestId === "number" && typeof value.title === "string"
-				? { type: "resetDialog", requestId: value.requestId, title: value.title, detail: stringValue(value.detail), confirmLabel: stringValue(value.confirmLabel, "OK"), cancelLabel: stringValue(value.cancelLabel, undefined), severity: stringValue(value.severity, "info"), options: arrayValue(value.options), selectedValue: stringValue(value.selectedValue, undefined) }
+				? { type: "resetDialog", requestId: value.requestId, title: value.title, detail: stringValue(value.detail), confirmLabel: stringValue(value.confirmLabel, "OK"), cancelLabel: stringValue(value.cancelLabel, undefined), severity: stringValue(value.severity, "info"), alternateLabel: stringValue(value.alternateLabel, undefined), options: arrayValue(value.options), selectedValue: stringValue(value.selectedValue, undefined) }
 				: null;
 		case "resetRestoreState":
 			return { type: "resetRestoreState", checkpointId: stringValue(value.checkpointId), message: stringValue(value.message) };
@@ -392,6 +410,10 @@ function parseExtensionMessage(value) {
 			return { type: "ideContext", label: stringValue(value.label) };
 		case "addMessage":
 			return typeof value.id === "string" && (value.role === "user" || value.role === "assistant") ? value : null;
+		case "addPromptImages":
+			return { type: "addPromptImages", images: arrayValue(value.images) };
+		case "setPrompt":
+			return { type: "setPrompt", text: stringValue(value.text), images: arrayValue(value.images) };
 		case "appendMessage":
 		case "appendThinking":
 			return typeof value.id === "string" ? { type: value.type, id: value.id, text: stringValue(value.text), error: value.error === true } : null;
@@ -420,7 +442,7 @@ window.addEventListener("message", (event) => {
 			setSlashCommands(message.commands);
 			break;
 		case "markdownSettings":
-			setMarkdownSettings({ allowRawHtml: message.allowRawHtml === true });
+			setMarkdownSettings({ allowRawHtml: message.allowRawHtml === true, allowRemoteImages: message.allowRemoteImages === true });
 			break;
 		case "chatSettings":
 			setChatSettings({ includeIdeContextByDefault: message.includeIdeContextByDefault === true });
@@ -478,7 +500,13 @@ window.addEventListener("message", (event) => {
 			if (message.role === "user") {
 				recordPromptHistory(message.text ?? "");
 			}
-			addMessage(message.id, message.role, message.text ?? "", message.loading ?? false, message.ideContextLabel ?? "", message.slashCommandLabel ?? "", message.secondary === true, message.error === true, message.compaction === true, message.checkpointId ?? "");
+			addMessage(message.id, message.role, message.text ?? "", message.loading ?? false, message.ideContextLabel ?? "", message.slashCommandLabel ?? "", message.secondary === true, message.error === true, message.compaction === true, message.checkpointId ?? "", Array.isArray(message.images) ? message.images : []);
+			break;
+		case "addPromptImages":
+			addPendingPromptImages(message.images);
+			break;
+		case "setPrompt":
+			setPromptDraft(message.text, message.images);
 			break;
 		case "appendMessage":
 			appendMessage(message.id, message.text, message.error === true);

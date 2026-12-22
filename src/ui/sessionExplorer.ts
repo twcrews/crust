@@ -4,11 +4,12 @@ import { errorMessage } from '../utils/errorMessage';
 import { getNonce } from '../utils/nonce';
 import type { SessionInfo } from './chatTypes';
 import { formatSessionDate, getInitialCwd, truncate } from './chatPanelUtils';
+import { confirmAndDeleteSession, getSessionTitle, pickSession } from './sessionDeletion';
 import { getSessionDirectoryForCwd, listSessionsForCwd } from './sessionHistory';
 import { CrustChatPanel } from './chatPanel';
 import { CrustTerminalView, getUseTerminalViewByDefaultSetting } from './terminalView';
 
-type SessionWebviewMessage = { type: 'openSession'; path: string } | { type: 'refresh' };
+type SessionWebviewMessage = { type: 'openSession'; path: string } | { type: 'deleteSession'; path: string } | { type: 'refresh' };
 
 function escapeHtml(value: string): string {
 	return value.replace(/[&<>"']/g, (character) => ({
@@ -34,6 +35,8 @@ function renderInlineMarkdown(value: string): string {
 			.replace(/~~([^~]+?)~~/g, '<s>$1</s>');
 	}).join('');
 }
+
+const trashIconSvg = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M2.75 4.25h10.5M6.25 4.25V2.75h3.5v1.5M4.25 4.25l.6 8.6a1 1 0 0 0 1 .9h4.3a1 1 0 0 0 1-.9l.6-8.6M6.75 6.75v4.5M9.25 6.75v4.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 export class CrustSessionExplorer implements vscode.WebviewViewProvider, vscode.Disposable {
 	private readonly output = getCrustOutputChannel();
@@ -98,20 +101,12 @@ export class CrustSessionExplorer implements vscode.WebviewViewProvider, vscode.
 				return;
 			}
 
-			const selected = await vscode.window.showQuickPick(
-				sessions.map((session) => ({
-					label: session.name || truncate(session.firstMessage, 80),
-					description: formatSessionDate(session.modified),
-					detail: `${session.messageCount} messages · ${session.path}`,
-					session,
-				})),
-				{ placeHolder: 'Select a Pi session to restore' },
-			);
+			const selected = await pickSession(sessions, () => CrustChatPanel.getAllOpenSessionPaths(), () => this.scheduleRefresh(0));
 			if (!selected) {
 				return;
 			}
 
-			await this.openSession(selected.session);
+			await this.openSession(selected);
 		} catch (error) {
 			this.output.appendLine(`[sessionExplorer] Failed to show session selector: ${errorMessage(error)}`);
 			void vscode.window.showErrorMessage(`Unable to load Pi sessions: ${errorMessage(error)}`);
@@ -187,7 +182,23 @@ export class CrustSessionExplorer implements vscode.WebviewViewProvider, vscode.
 			return;
 		}
 		const session = this.sessions.find((candidate) => candidate.path === parsed.path);
+		if (parsed.type === 'deleteSession') {
+			void this.deleteSession(session);
+			return;
+		}
 		void this.openSession(session);
+	}
+
+	private async deleteSession(session?: SessionInfo): Promise<void> {
+		if (!session) {
+			return;
+		}
+		if (await confirmAndDeleteSession(session, CrustChatPanel.getAllOpenSessionPaths())) {
+			this.output.appendLine(`[sessionExplorer] Deleted session ${session.path}`);
+			this.sessions = this.sessions.filter((candidate) => candidate.path !== session.path);
+			this.render();
+			void this.refresh();
+		}
 	}
 
 	private parseMessage(message: unknown): SessionWebviewMessage | undefined {
@@ -198,8 +209,8 @@ export class CrustSessionExplorer implements vscode.WebviewViewProvider, vscode.
 		if (record.type === 'refresh') {
 			return { type: 'refresh' };
 		}
-		return record.type === 'openSession' && typeof record.path === 'string'
-			? { type: 'openSession', path: record.path }
+		return (record.type === 'openSession' || record.type === 'deleteSession') && typeof record.path === 'string'
+			? { type: record.type, path: record.path }
 			: undefined;
 	}
 
@@ -227,9 +238,15 @@ export class CrustSessionExplorer implements vscode.WebviewViewProvider, vscode.
 	<style>
 		body { margin: 0; padding: 4px 0; color: var(--vscode-foreground); font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); }
 		.message { padding: 8px 12px; color: var(--vscode-descriptionForeground); }
+		.session-row { position: relative; }
 		.session { display: block; width: 100%; box-sizing: border-box; padding: 7px 12px 8px; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; font: inherit; }
-		.session:hover { background: var(--vscode-list-hoverBackground); }
+		.session-row:hover .session { background: var(--vscode-list-hoverBackground); }
+		.session-row.deletable:hover .session { padding-right: 36px; }
 		.session.open { background: var(--vscode-list-inactiveSelectionBackground); color: var(--vscode-list-inactiveSelectionForeground); }
+		.delete-session { position: absolute; top: 50%; right: 8px; transform: translateY(-50%); display: none; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--vscode-icon-foreground, var(--vscode-foreground)); cursor: pointer; }
+		.session-row:hover .delete-session, .delete-session:focus-visible { display: inline-flex; }
+		.delete-session:hover { background: var(--vscode-toolbar-hoverBackground); color: var(--vscode-errorForeground); }
+		.delete-session:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 		.session.open .date { color: var(--vscode-list-inactiveSelectionForeground); opacity: 0.85; }
 		.session:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 		.title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -247,6 +264,12 @@ export class CrustSessionExplorer implements vscode.WebviewViewProvider, vscode.
 		function attachSessionListeners() {
 			document.querySelectorAll('.session[data-path]').forEach((button) => {
 				button.addEventListener('click', () => vscode.postMessage({ type: 'openSession', path: button.dataset.path }));
+			});
+			document.querySelectorAll('.delete-session[data-path]').forEach((button) => {
+				button.addEventListener('click', (event) => {
+					event.stopPropagation();
+					vscode.postMessage({ type: 'deleteSession', path: button.dataset.path });
+				});
 			});
 		}
 		attachSessionListeners();
@@ -270,13 +293,18 @@ export class CrustSessionExplorer implements vscode.WebviewViewProvider, vscode.
 		if (!this.sessions.length) {
 			return '<div class="message">No Pi sessions found</div>';
 		}
-		const openSessionPaths = new Set([...CrustChatPanel.getOpenSessionPaths(), ...CrustTerminalView.getOpenSessionPaths()]);
+		const openSessionPaths = CrustChatPanel.getAllOpenSessionPaths();
 		return this.sessions.map((session) => {
 			const title = session.name || truncate(session.firstMessage, 80);
 			const tooltip = [title, session.firstMessage, `${session.messageCount} messages`, session.path].filter(Boolean).join('\n');
-			const className = openSessionPaths.has(session.path) ? 'session open' : 'session';
+			const isOpen = openSessionPaths.has(session.path);
+			const className = isOpen ? 'session open' : 'session';
 			const messageLabel = `${session.messageCount} ${session.messageCount === 1 ? 'message' : 'messages'}`;
-			return `<button type="button" class="${className}" data-path="${escapeHtml(session.path)}" title="${escapeHtml(tooltip)}"><div class="title">${renderInlineMarkdown(title)}</div><div class="date">${escapeHtml(formatSessionDate(session.modified))} · ${escapeHtml(messageLabel)}</div></button>`;
+			const path = escapeHtml(session.path);
+			const sessionButton = `<button type="button" class="${className}" data-path="${path}" title="${escapeHtml(tooltip)}"><div class="title">${renderInlineMarkdown(title)}</div><div class="date">${escapeHtml(formatSessionDate(session.modified))} · ${escapeHtml(messageLabel)}</div></button>`;
+			// Open sessions cannot be deleted: their Pi process still writes to the session file.
+			const deleteButton = isOpen ? '' : `<button type="button" class="delete-session" data-path="${path}" title="Delete session" aria-label="Delete session ${escapeHtml(getSessionTitle(session))}">${trashIconSvg}</button>`;
+			return `<div class="session-row${isOpen ? '' : ' deletable'}">${sessionButton}${deleteButton}</div>`;
 		}).join('');
 	}
 

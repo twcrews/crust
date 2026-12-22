@@ -1,8 +1,14 @@
 import type { Dirent } from 'node:fs';
 
+import { parsePromptImages, PromptImage } from './promptImages';
+
 export type WebviewMessage =
-	| { type: 'submit'; text: string; includeIdeContext: boolean }
-	| { type: 'steer'; text: string }
+	| { type: 'submit'; text: string; includeIdeContext: boolean; images: PromptImage[] }
+	| { type: 'steer'; text: string; images: PromptImage[] }
+	| { type: 'pickImages' }
+	| { type: 'attachImageUris'; uris: string[] }
+	| { type: 'forkFromPrompt'; text: string; occurrence: number; images: PromptImage[]; checkpointId?: string }
+	| { type: 'openImage'; source: string }
 	| { type: 'cancel' }
 	| { type: 'selectModel'; modelKey: string | undefined }
 	| { type: 'showHistory' }
@@ -13,7 +19,7 @@ export type WebviewMessage =
 	| { type: 'validateFileReferences'; requestId: number; references: string[] }
 	| { type: 'refreshSlashCommands' }
 	| { type: 'requestResetToCheckpoint'; checkpointId: string; skipConfirmation: boolean }
-	| { type: 'resetDialogResponse'; requestId: number; action: 'confirm' | 'cancel'; selectedValue?: string }
+	| { type: 'resetDialogResponse'; requestId: number; action: 'confirm' | 'cancel' | 'alternate'; selectedValue?: string }
 	| { type: 'webviewLog'; message: string; details: unknown; level: 'info' | 'warn' | 'error' };
 
 export function parseWebviewMessage(value: unknown): WebviewMessage | undefined {
@@ -29,10 +35,27 @@ export function parseWebviewMessage(value: unknown): WebviewMessage | undefined 
 	switch (message.type) {
 		case 'submit':
 			return typeof message.text === 'string'
-				? { type: 'submit', text: message.text, includeIdeContext: message.includeIdeContext === true }
+				? { type: 'submit', text: message.text, includeIdeContext: message.includeIdeContext === true, images: parsePromptImages(message.images) }
 				: undefined;
 		case 'steer':
-			return typeof message.text === 'string' ? { type: 'steer', text: message.text } : undefined;
+			return typeof message.text === 'string' ? { type: 'steer', text: message.text, images: parsePromptImages(message.images) } : undefined;
+		case 'attachImageUris':
+			return Array.isArray(message.uris)
+				? { type: 'attachImageUris', uris: message.uris.filter((uri): uri is string => typeof uri === 'string') }
+				: undefined;
+		case 'forkFromPrompt':
+			return typeof message.text === 'string'
+				? {
+					type: 'forkFromPrompt',
+					text: message.text,
+					occurrence: typeof message.occurrence === 'number' && Number.isInteger(message.occurrence) && message.occurrence >= 0 ? message.occurrence : 0,
+					images: parsePromptImages(message.images),
+					...(typeof message.checkpointId === 'string' && message.checkpointId ? { checkpointId: message.checkpointId } : {}),
+				}
+				: undefined;
+		case 'openImage':
+			return typeof message.source === 'string' && message.source.trim() ? { type: 'openImage', source: message.source } : undefined;
+		case 'pickImages':
 		case 'cancel':
 		case 'showHistory':
 		case 'newChat':
@@ -41,7 +64,7 @@ export function parseWebviewMessage(value: unknown): WebviewMessage | undefined 
 		case 'requestResetToCheckpoint':
 			return typeof message.checkpointId === 'string' ? { type: 'requestResetToCheckpoint', checkpointId: message.checkpointId, skipConfirmation: message.skipConfirmation === true } : undefined;
 		case 'resetDialogResponse':
-			if (typeof message.requestId !== 'number' || (message.action !== 'confirm' && message.action !== 'cancel')) {
+			if (typeof message.requestId !== 'number' || (message.action !== 'confirm' && message.action !== 'cancel' && message.action !== 'alternate')) {
 				return undefined;
 			}
 			return typeof message.selectedValue === 'string'

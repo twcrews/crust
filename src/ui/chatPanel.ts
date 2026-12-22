@@ -12,21 +12,53 @@ import { parseWebviewMessage, type SessionInfo } from './chatTypes';
 import { getChatWebviewHtml } from './chatWebview';
 import { buildPromptWithIdeContext, getIdeContext } from './ideContext';
 import { getMessageRole, getMessageText } from './messageUtils';
-import { createId, formatErrorForChat, formatSessionDate, getAbortMessage, getInitialCwd, getLastModelFromSessionText, getModelContextWindow, getPostLogDetails, getSessionPath, getWorkspaceStatus, hasMessageUsage, isAbortedAssistantMessage, modelKey, truncate } from './chatPanelUtils';
+import { createId, formatErrorForChat, formatSessionDate, findForkEntryId, getAbortMessage, getInitialCwd, getLastModelFromSessionText, getModelContextWindow, getPostLogDetails, getSessionPath, getWorkspaceStatus, hasMessageUsage, isAbortedAssistantMessage, modelKey, truncate } from './chatPanelUtils';
 import { createConversationState, resetStreamingState, type ConversationState } from './conversationState';
 import { getPathSuggestions } from './pathAutocomplete';
 import { ReversionManager, type FileSnapshot, type ResetPlan } from './reversionManager';
 import { listSessions } from './sessionHistory';
+import { pickSession } from './sessionDeletion';
 import { restoreSessionMessages } from './sessionRestoreRenderer';
+import { CrustTerminalView } from './terminalView';
 import { getBuiltinSlashCommands, getPiChangelogMarkdown, isSupportedBuiltinSlashCommand, orderSlashCommands } from './slashCommands';
 import { StreamingEventRenderer } from './streamingEventRenderer';
 import { getToolPath } from './toolUtils';
 import { formatUsageStatus } from './usageStatus';
+import { loadPromptImageFiles, PromptImage, resolveImageOpenTarget, toRpcImages, writeTempPromptImage } from './promptImages';
 
 const execFileAsync = promisify(execFile);
 
 function getAllowRawHtmlSetting(): boolean {
 	return vscode.workspace.getConfiguration('crust.markdown').get<boolean>('allowRawHtml', false);
+}
+
+type DialogResponse = { confirmed: boolean; alternate?: boolean; selectedValue?: string };
+
+type ForkRequest = { sessionPath: string; entryId: string; promptText: string; images: PromptImage[] };
+
+async function isFile(path: string): Promise<boolean> {
+	try {
+		return (await stat(path)).isFile();
+	} catch {
+		return false;
+	}
+}
+
+function formatImageCount(count: number): string {
+	return count === 1 ? '1 image' : `${count} images`;
+}
+
+function getAllowRemoteImagesSetting(): boolean {
+	return vscode.workspace.getConfiguration('crust.markdown').get<boolean>('allowRemoteImages', false);
+}
+
+/** Lets the chat webview load images from the extension, the workspace folders, and Pi's working directory. */
+function getLocalResourceRoots(extensionUri: vscode.Uri, cwd: string | undefined): vscode.Uri[] {
+	const roots = [extensionUri, ...(vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri)];
+	if (cwd) {
+		roots.push(vscode.Uri.file(cwd));
+	}
+	return roots;
 }
 
 function getPiCommandPathSetting(): string {
@@ -35,6 +67,10 @@ function getPiCommandPathSetting(): string {
 
 function getIncludeIdeContextByDefaultSetting(): boolean {
 	return vscode.workspace.getConfiguration('crust.chat').get<boolean>('includeIdeContextByDefault', false);
+}
+
+function getShowCostSetting(): boolean {
+	return vscode.workspace.getConfiguration('crust.chat').get<boolean>('showCost', true);
 }
 
 function snapshotLogDetails(snapshot: FileSnapshot): Record<string, unknown> {
@@ -191,6 +227,7 @@ export class CrustChatPanel implements vscode.Disposable {
 	private sessionWatcher: FSWatcher | undefined;
 	private sessionWatcherTimer: NodeJS.Timeout | undefined;
 	private allowRawHtml = getAllowRawHtmlSetting();
+	private allowRemoteImages = getAllowRemoteImagesSetting();
 	private includeIdeContextByDefault = getIncludeIdeContextByDefaultSetting();
 	private projectFilesByRoot = new Map<string, Set<string>>();
 	private readonly reversionManager: ReversionManager;
@@ -198,21 +235,20 @@ export class CrustChatPanel implements vscode.Disposable {
 	private submittedPromptCount = 0;
 	private readonly activeToolArgs = new Map<string, unknown>();
 	private resetDialogRequestId = 0;
-	private readonly pendingResetDialogs = new Map<number, (response: { confirmed: boolean; selectedValue?: string }) => void>();
+	private readonly pendingResetDialogs = new Map<number, (response: DialogResponse) => void>();
 
 	static show(context: vscode.ExtensionContext): void {
 		void CrustChatPanel.open(context);
 	}
 
+	/** Opens a new chat tab with a fresh Pi session, next to the last focused chat when there is one. */
 	static async newSession(context: vscode.ExtensionContext): Promise<void> {
 		const panel = this.lastFocusedPanel ?? this.openPanels.values().next().value as CrustChatPanel | undefined;
-		if (panel) {
-			panel.panel.reveal(panel.panel.viewColumn ?? vscode.ViewColumn.Beside);
-			await panel.newChat();
-			panel.focusPrompt();
-			return;
-		}
-		await CrustChatPanel.open(context, undefined, true);
+		await CrustChatPanel.open(context, undefined, true, undefined, panel?.panel.viewColumn ?? vscode.ViewColumn.Beside);
+	}
+
+	static getAllOpenSessionPaths(): Set<string> {
+		return new Set([...CrustChatPanel.getOpenSessionPaths(), ...CrustTerminalView.getOpenSessionPaths()]);
 	}
 
 	static hasOpenPanel(): boolean {
@@ -254,15 +290,15 @@ export class CrustChatPanel implements vscode.Disposable {
 		});
 	}
 
-	private static async open(context: vscode.ExtensionContext, sessionPath?: string, startNewSession = false): Promise<void> {
+	private static async open(context: vscode.ExtensionContext, sessionPath?: string, startNewSession = false, forkRequest?: ForkRequest, viewColumn = vscode.ViewColumn.Beside): Promise<void> {
 		const panel = vscode.window.createWebviewPanel(
 			CrustChatPanel.viewType,
 			'Crust Chat',
-			vscode.ViewColumn.Beside,
+			viewColumn,
 			{ enableScripts: true, retainContextWhenHidden: true },
 		);
 
-		const chatPanel = new CrustChatPanel(context, panel, sessionPath, startNewSession);
+		const chatPanel = new CrustChatPanel(context, panel, sessionPath, startNewSession, forkRequest);
 		if (getLockEditorGroupOnOpenSetting()) {
 			await vscode.commands.executeCommand('workbench.action.lockEditorGroup');
 		}
@@ -274,13 +310,21 @@ export class CrustChatPanel implements vscode.Disposable {
 		private readonly panel: vscode.WebviewPanel,
 		private readonly restoredSessionPath?: string,
 		private readonly startNewSession = false,
+		private readonly forkRequest?: ForkRequest,
 	) {
 		this.cwd = getInitialCwd();
 		this.client = new PiRpcClient(this.cwd, getPiCommandPathSetting());
 		this.reversionManager = new ReversionManager(this.context, this.cwd);
 		this.log('Creating chat panel', { cwd: this.cwd });
 		this.panel.iconPath = this.getIconPath();
-		this.panel.webview.html = getChatWebviewHtml(this.context.extensionUri, this.panel.webview, { allowRawHtml: this.allowRawHtml, includeIdeContextByDefault: this.includeIdeContextByDefault, initialSessionLoading: Boolean(this.restoredSessionPath) });
+		this.panel.webview.options = { enableScripts: true, localResourceRoots: getLocalResourceRoots(this.context.extensionUri, this.cwd) };
+		this.panel.webview.html = getChatWebviewHtml(this.context.extensionUri, this.panel.webview, {
+			allowRawHtml: this.allowRawHtml,
+			includeIdeContextByDefault: this.includeIdeContextByDefault,
+			initialSessionLoading: Boolean(this.restoredSessionPath || this.forkRequest),
+			allowRemoteImages: this.allowRemoteImages,
+			cwd: this.cwd,
+		});
 
 		CrustChatPanel.openPanels.add(this);
 		CrustChatPanel.lastFocusedPanel = this;
@@ -345,7 +389,11 @@ export class CrustChatPanel implements vscode.Disposable {
 				getBuiltinSlashCommands((message, details, level) => this.log(message, details, level)),
 			]);
 			let state = initialState;
-			if (this.restoredSessionPath && getSessionPath(state) !== this.restoredSessionPath) {
+			let forked = false;
+			if (this.forkRequest) {
+				forked = await this.forkFromRequest(this.forkRequest, getSessionPath(state));
+				state = await this.client.getState();
+			} else if (this.restoredSessionPath && getSessionPath(state) !== this.restoredSessionPath) {
 				try {
 					this.log('Switching to restored webview session', { path: this.restoredSessionPath });
 					if (await this.client.switchSession(this.restoredSessionPath)) {
@@ -375,12 +423,16 @@ export class CrustChatPanel implements vscode.Disposable {
 			this.post({ type: 'sessionTitle', title: 'New Chat' });
 			this.postModels();
 			this.postSlashCommands();
-			if (this.restoredSessionPath && messages.length) {
+			if ((this.restoredSessionPath || forked) && messages.length) {
 				await this.restoreMessages(messages);
 			} else {
 				await this.postSessionStatus(messages);
 			}
 			this.postSessionLoading(false);
+			if (forked && this.forkRequest) {
+				this.post({ type: 'addMessage', id: createId('assistant'), role: 'assistant', text: 'Forked session. Edit the prompt below and send it to continue on this branch.', secondary: true });
+				this.post({ type: 'setPrompt', text: this.forkRequest.promptText, images: this.forkRequest.images });
+			}
 			this.log('Initialized chat panel', { modelCount: models.length, messageCount: messages.length, commandCount: commands.length, contextWindow: this.contextWindow });
 		} catch (error) {
 			this.postSessionLoading(false);
@@ -401,10 +453,22 @@ export class CrustChatPanel implements vscode.Disposable {
 		}
 		switch (message.type) {
 			case 'submit':
-				await this.submitPrompt(message.text ?? '', message.includeIdeContext !== false);
+				await this.submitPrompt(message.text ?? '', message.includeIdeContext !== false, undefined, message.images);
 				break;
 			case 'steer':
-				await this.steerPrompt(message.text ?? '');
+				await this.steerPrompt(message.text ?? '', message.images);
+				break;
+			case 'pickImages':
+				await this.pickPromptImages();
+				break;
+			case 'attachImageUris':
+				await this.attachPromptImageUris(message.uris);
+				break;
+			case 'forkFromPrompt':
+				await this.openForkFromPrompt(message.text, message.occurrence, message.images, message.checkpointId);
+				break;
+			case 'openImage':
+				await this.openImage(message.source);
 				break;
 			case 'cancel':
 				await this.cancelPrompt();
@@ -416,7 +480,7 @@ export class CrustChatPanel implements vscode.Disposable {
 				await this.showHistory();
 				break;
 			case 'newChat':
-				await this.newChat();
+				await CrustChatPanel.open(this.context, undefined, true, undefined, this.panel.viewColumn ?? vscode.ViewColumn.Active);
 				break;
 			case 'slashCommand':
 				await this.runSlashCommand(message.commandName ?? '', message.commandText ?? '');
@@ -437,7 +501,7 @@ export class CrustChatPanel implements vscode.Disposable {
 				await this.resetCodeToCheckpoint(message.checkpointId, { skipConfirmation: message.skipConfirmation });
 				break;
 			case 'resetDialogResponse':
-				this.resolveResetDialog(message.requestId, message.action === 'confirm', message.selectedValue);
+				this.resolveResetDialog(message.requestId, message.action, message.selectedValue);
 				break;
 			case 'webviewLog':
 				if (message.level === 'warn' || message.level === 'error') {
@@ -667,21 +731,16 @@ export class CrustChatPanel implements vscode.Disposable {
 				return;
 			}
 
-			const selected = await vscode.window.showQuickPick(
-				sessions.map((session) => ({
-					label: session.name || truncate(session.firstMessage, 80),
-					description: formatSessionDate(session.modified),
-					detail: `${session.messageCount} messages · ${session.path}`,
-					session,
-				})),
-				{ placeHolder: 'Select a Pi session to restore' },
-			);
+			const selected = await pickSession(sessions, () => CrustChatPanel.getAllOpenSessionPaths(), (session) => {
+				this.log('Deleted session from history', { path: session.path });
+				CrustChatPanel.onDidChangeOpenSessionsEmitter.fire();
+			});
 			if (!selected) {
 				return;
 			}
 
-			this.log('Selected session from history', { path: selected.session.path });
-			await this.restoreSession(selected.session);
+			this.log('Selected session from history', { path: selected.path });
+			await this.restoreSession(selected);
 		} catch (error) {
 			this.postError(errorMessage(error), { operation: 'showHistory' });
 		}
@@ -1149,7 +1208,7 @@ export class CrustChatPanel implements vscode.Disposable {
 
 	private postCurrentUsageStatus(): void {
 		const messages = this.conversationState.activeUsageMessage === undefined ? this.conversationState.usageMessages : [...this.conversationState.usageMessages, this.conversationState.activeUsageMessage];
-		this.post({ type: 'status', message: formatUsageStatus(messages, this.contextWindow) });
+		this.post({ type: 'status', message: formatUsageStatus(messages, this.contextWindow, { showCost: getShowCostSetting() }) });
 	}
 
 	private postIdeContext(): void {
@@ -1259,21 +1318,21 @@ export class CrustChatPanel implements vscode.Disposable {
 		this.sessionWatcher = undefined;
 	}
 
-	private async submitPrompt(text: string, includeIdeContext: boolean, display?: { text?: string; slashCommandLabel?: string }): Promise<void> {
+	private async submitPrompt(text: string, includeIdeContext: boolean, display?: { text?: string; slashCommandLabel?: string }, images: PromptImage[] = []): Promise<void> {
 		this.postResetRestoreState(undefined);
 		const trimmed = text.trim();
 		const displayText = display?.text ?? trimmed;
 		const ideContext = includeIdeContext ? getIdeContext(this.lastActiveTextEditor) : undefined;
 		const promptText = ideContext ? buildPromptWithIdeContext(trimmed, ideContext) : trimmed;
-		this.log('Submitting prompt', { length: trimmed.length, promptLength: promptText.length, followUp: this.conversationState.isStreaming, ideContext: ideContext?.label, slashCommand: display?.slashCommandLabel });
-		if (!trimmed) {
+		this.log('Submitting prompt', { length: trimmed.length, promptLength: promptText.length, images: images.length, followUp: this.conversationState.isStreaming, ideContext: ideContext?.label, slashCommand: display?.slashCommandLabel });
+		if (!trimmed && images.length === 0) {
 			return;
 		}
 
 		await this.refreshCurrentModel();
 
 		if (!this.conversationState.hasSessionTitle) {
-			this.setSessionTitleFromPrompt(display?.slashCommandLabel ?? displayText);
+			this.setSessionTitleFromPrompt(display?.slashCommandLabel ?? (displayText || formatImageCount(images.length)));
 		}
 
 		const userMessageId = createId('user');
@@ -1288,7 +1347,7 @@ export class CrustChatPanel implements vscode.Disposable {
 		this.conversationState.activeTextMessageIds.clear();
 		this.conversationState.activeAbortIndicatorShown = false;
 		this.conversationState.activeErrorMessageShown = false;
-		this.post({ type: 'addMessage', id: userMessageId, role: 'user', text: displayText, ideContextLabel: ideContext?.label, slashCommandLabel: display?.slashCommandLabel, checkpointId: checkpoint.id });
+		this.post({ type: 'addMessage', id: userMessageId, role: 'user', text: displayText, ideContextLabel: ideContext?.label, slashCommandLabel: display?.slashCommandLabel, checkpointId: checkpoint.id, images });
 		this.post({ type: 'addMessage', id: this.conversationState.activeLoadingMessageId, role: 'assistant', text: '', loading: true });
 		this.setProcessing(true);
 		this.conversationState.activeUsageMessage = undefined;
@@ -1297,7 +1356,7 @@ export class CrustChatPanel implements vscode.Disposable {
 		}
 
 		try {
-			await this.client.prompt(promptText, this.conversationState.isStreaming ? 'followUp' : undefined);
+			await this.client.prompt(promptText, this.conversationState.isStreaming ? 'followUp' : undefined, toRpcImages(images));
 		} catch (error) {
 			const message = errorMessage(error);
 			this.log('Prompt failed', { error: message }, 'error');
@@ -1308,22 +1367,191 @@ export class CrustChatPanel implements vscode.Disposable {
 		}
 	}
 
-	private async steerPrompt(text: string): Promise<void> {
+	private async steerPrompt(text: string, images: PromptImage[] = []): Promise<void> {
 		const trimmed = text.trim();
-		if (!trimmed) {
+		if (!trimmed && images.length === 0) {
 			return;
 		}
 		if (!this.conversationState.isProcessing) {
-			await this.submitPrompt(trimmed, true);
+			await this.submitPrompt(trimmed, true, undefined, images);
 			return;
 		}
 
 		try {
-			this.log('Steering prompt', { length: trimmed.length });
-			this.post({ type: 'addMessage', id: createId('user'), role: 'user', text: trimmed });
-			await this.client.steer(trimmed);
+			this.log('Steering prompt', { length: trimmed.length, images: images.length });
+			this.post({ type: 'addMessage', id: createId('user'), role: 'user', text: trimmed, images });
+			await this.client.steer(trimmed, toRpcImages(images));
 		} catch (error) {
 			this.postError(errorMessage(error), { operation: 'steerPrompt' });
+		}
+	}
+
+	/** Opens a new chat tab that forks the current session just before the selected prompt. */
+	private async openForkFromPrompt(text: string, occurrence: number, images: PromptImage[], checkpointId: string | undefined): Promise<void> {
+		if (this.conversationState.isProcessing || this.conversationState.isStreaming) {
+			void vscode.window.showInformationMessage('Wait for the current response to finish before forking the session.');
+			return;
+		}
+		const sessionPath = this.activeSessionPath;
+		if (!sessionPath) {
+			void vscode.window.showWarningMessage('This chat has no saved Pi session to fork yet.');
+			return;
+		}
+		try {
+			const forkMessages = await this.client.getForkMessages();
+			const entryId = findForkEntryId(forkMessages, text, occurrence);
+			this.log('Forking from prompt', { occurrence, candidates: forkMessages.length, found: Boolean(entryId) });
+			if (!entryId) {
+				void vscode.window.showWarningMessage('Unable to find this prompt in the Pi session. Use /fork to choose a prompt instead.');
+				return;
+			}
+			if (checkpointId && !await this.offerCodeRevertBeforeFork(checkpointId)) {
+				return;
+			}
+			await CrustChatPanel.open(this.context, undefined, false, { sessionPath, entryId, promptText: text, images }, this.panel.viewColumn ?? vscode.ViewColumn.Active);
+		} catch (error) {
+			this.postError(errorMessage(error), { operation: 'forkFromPrompt' });
+		}
+	}
+
+	/**
+	 * When Crust tracked file changes after the prompt being forked, asks whether to also revert them.
+	 * Returns false when the user cancels (or the revert fails), in which case no fork is opened.
+	 */
+	private async offerCodeRevertBeforeFork(checkpointId: string): Promise<boolean> {
+		if (this.activeSessionPath) {
+			await this.reversionManager.updateCheckpointSessionPath(checkpointId, this.activeSessionPath);
+		}
+		let plan: ResetPlan;
+		try {
+			plan = await this.reversionManager.buildResetPlan(checkpointId);
+		} catch (error) {
+			this.log('Unable to build reset plan before fork', { checkpointId, error: errorMessage(error) }, 'warn');
+			return true;
+		}
+		this.log('Reset plan built before fork', getResetPlanLogDetails(plan));
+		if (!plan.affectedFiles.length && !plan.conflicts.length) {
+			return true;
+		}
+		if (plan.conflicts.length) {
+			const response = await this.showSelectionDialog({
+				title: 'Code changes made since this prompt cannot be reverted automatically.',
+				detail: ['Some files changed outside of Crust:', ...plan.conflicts.map((conflict) => `- ${conflict.message}`), '', 'You can still fork the conversation and keep the current code.'].join('\n'),
+				confirmLabel: 'Fork Only',
+				cancelLabel: 'Cancel',
+				severity: 'warning',
+			});
+			return response.confirmed;
+		}
+		const response = await this.showSelectionDialog({
+			title: 'Also revert code changes made since this prompt?',
+			detail: [
+				`Affected files: ${plan.stats.affectedFileCount}`,
+				`Lines to be added: ${plan.stats.addedLineCount}`,
+				`Lines to be removed: ${plan.stats.removedLineCount}`,
+				plan.unsafeMutationCount ? `Warning: ${plan.unsafeMutationCount} shell command${plan.unsafeMutationCount === 1 ? '' : 's'} ran after this point. Some changes may not be tracked.` : undefined,
+			].filter((line): line is string => Boolean(line)).join('\n'),
+			confirmLabel: 'Fork and Revert Code',
+			alternateLabel: 'Fork Only',
+			cancelLabel: 'Cancel',
+			severity: 'warning',
+		});
+		if (response.alternate) {
+			return true;
+		}
+		if (!response.confirmed) {
+			return false;
+		}
+		try {
+			const appliedPlan = await this.reversionManager.applyResetPlan(plan);
+			this.post({ type: 'status', message: `Reverted ${appliedPlan.stats.affectedFileCount} file${appliedPlan.stats.affectedFileCount === 1 ? '' : 's'}.` });
+			this.postResetRestoreState(appliedPlan.safetyCheckpointId);
+			return true;
+		} catch (error) {
+			this.log('Revert before fork failed', { checkpointId, error: errorMessage(error) }, 'error');
+			await this.showResetDialog({ title: `Unable to revert code, fork cancelled: ${errorMessage(error)}`, confirmLabel: 'OK', severity: 'error' });
+			return false;
+		}
+	}
+
+	private async forkFromRequest(request: ForkRequest, currentSessionPath: string | undefined): Promise<boolean> {
+		try {
+			if (currentSessionPath !== request.sessionPath && !await this.client.switchSession(request.sessionPath)) {
+				throw new Error('Unable to open the source session.');
+			}
+			this.log('Forking session in new chat panel', { sessionPath: request.sessionPath, entryId: request.entryId });
+			if (!await this.client.fork(request.entryId)) {
+				this.post({ type: 'status', message: 'Fork cancelled.' });
+				return false;
+			}
+			return true;
+		} catch (error) {
+			this.postError(`Unable to fork session: ${errorMessage(error)}`, { operation: 'forkFromRequest' });
+			return false;
+		}
+	}
+
+	private async openImage(source: string): Promise<void> {
+		const target = resolveImageOpenTarget(source, this.cwd);
+		this.log('Opening image', { kind: target?.kind });
+		try {
+			if (!target) {
+				void vscode.window.showWarningMessage('This image cannot be opened.');
+				return;
+			}
+			if (target.kind === 'external') {
+				await vscode.env.openExternal(vscode.Uri.parse(target.url, true));
+				return;
+			}
+			const path = target.kind === 'data' ? await writeTempPromptImage(target.image) : target.path;
+			if (target.kind === 'file' && !await isFile(path)) {
+				void vscode.window.showWarningMessage(`Image not found: ${path}`);
+				return;
+			}
+			await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path), { preview: false });
+		} catch (error) {
+			this.postError(errorMessage(error), { operation: 'openImage' });
+		}
+	}
+
+	private async pickPromptImages(): Promise<void> {
+		const uris = await vscode.window.showOpenDialog({
+			canSelectMany: true,
+			openLabel: 'Attach',
+			title: 'Attach images to prompt',
+			defaultUri: this.cwd ? vscode.Uri.file(this.cwd) : undefined,
+			filters: { Images: ['png', 'jpg', 'jpeg', 'gif', 'webp'] },
+		});
+		if (uris?.length) {
+			await this.loadAndPostPromptImages(uris.map((uri) => uri.fsPath));
+		}
+	}
+
+	private async attachPromptImageUris(rawUris: string[]): Promise<void> {
+		const paths: string[] = [];
+		for (const rawUri of rawUris) {
+			try {
+				const uri = vscode.Uri.parse(rawUri.trim(), true);
+				if (uri.scheme === 'file') {
+					paths.push(uri.fsPath);
+				}
+			} catch {
+				// Ignore malformed URIs from the drop payload.
+			}
+		}
+		if (paths.length) {
+			await this.loadAndPostPromptImages(paths);
+		}
+	}
+
+	private async loadAndPostPromptImages(paths: string[]): Promise<void> {
+		const { images, errors } = await loadPromptImageFiles(paths);
+		this.log('Loaded prompt images', { requested: paths.length, loaded: images.length, errors });
+		if (images.length) {
+			this.post({ type: 'addPromptImages', images });
+		}
+		if (errors.length) {
+			void vscode.window.showWarningMessage(`Some images could not be attached: ${errors.join(' ')}`);
 		}
 	}
 
@@ -1418,7 +1646,7 @@ export class CrustChatPanel implements vscode.Disposable {
 		return this.showSelectionDialog(options).then((response) => response.confirmed);
 	}
 
-	private showSelectionDialog(options: { title: string; detail?: string; confirmLabel: string; cancelLabel?: string; severity: 'info' | 'warning' | 'error'; options?: { value: string; label: string; description?: string }[]; selectedValue?: string }): Promise<{ confirmed: boolean; selectedValue?: string }> {
+	private showSelectionDialog(options: { title: string; detail?: string; confirmLabel: string; cancelLabel?: string; alternateLabel?: string; severity: 'info' | 'warning' | 'error'; options?: { value: string; label: string; description?: string }[]; selectedValue?: string }): Promise<DialogResponse> {
 		const requestId = ++this.resetDialogRequestId;
 		this.post({ type: 'resetDialog', requestId, ...options });
 		return new Promise((resolve) => {
@@ -1426,13 +1654,13 @@ export class CrustChatPanel implements vscode.Disposable {
 		});
 	}
 
-	private resolveResetDialog(requestId: number, confirmed: boolean, selectedValue?: string): void {
+	private resolveResetDialog(requestId: number, action: 'confirm' | 'cancel' | 'alternate', selectedValue?: string): void {
 		const resolve = this.pendingResetDialogs.get(requestId);
 		if (!resolve) {
 			return;
 		}
 		this.pendingResetDialogs.delete(requestId);
-		resolve({ confirmed, selectedValue });
+		resolve({ confirmed: action === 'confirm', alternate: action === 'alternate', selectedValue });
 	}
 
 	private async selectModel(selectedModelKey: string | undefined): Promise<void> {
@@ -1586,9 +1814,19 @@ export class CrustChatPanel implements vscode.Disposable {
 			this.allowRawHtml = getAllowRawHtmlSetting();
 			this.postMarkdownSettings();
 		}
+		if (event.affectsConfiguration('crust.markdown.allowRemoteImages')) {
+			this.allowRemoteImages = getAllowRemoteImagesSetting();
+			this.postMarkdownSettings();
+			if (this.allowRemoteImages) {
+				void vscode.window.showInformationMessage('Remote images are now allowed. Reopen existing Crust chat tabs to display them.');
+			}
+		}
 		if (event.affectsConfiguration('crust.chat.includeIdeContextByDefault')) {
 			this.includeIdeContextByDefault = getIncludeIdeContextByDefaultSetting();
 			this.postChatSettings();
+		}
+		if (event.affectsConfiguration('crust.chat.showCost') && (this.conversationState.usageMessages.length || this.conversationState.activeUsageMessage !== undefined)) {
+			this.postCurrentUsageStatus();
 		}
 		if (event.affectsConfiguration('crust.pi.commandPath')) {
 			void this.client.setCommandPath(getPiCommandPathSetting()).then(
@@ -1602,7 +1840,7 @@ export class CrustChatPanel implements vscode.Disposable {
 	}
 
 	private postMarkdownSettings(): void {
-		this.post({ type: 'markdownSettings', allowRawHtml: this.allowRawHtml });
+		this.post({ type: 'markdownSettings', allowRawHtml: this.allowRawHtml, allowRemoteImages: this.allowRemoteImages });
 	}
 
 	private postChatSettings(): void {

@@ -93,6 +93,9 @@ export type ToolResult = {
 	details?: { diff?: string; [key: string]: unknown };
 };
 
+/** Pi RPC `ImageContent`, accepted by the `prompt` and `steer` commands. */
+export type RpcImageContent = { type: 'image'; data: string; mimeType: string };
+
 export type Model = {
 	id: string;
 	name?: string;

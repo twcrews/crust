@@ -211,3 +211,59 @@
 	font-weight: 600;
 	background: var(--vscode-editor-inactiveSelectionBackground);
 }
+[data-markdown] img {
+	max-width: 100%;
+	max-height: 300px;
+	height: auto;
+	border-radius: 4px;
+	vertical-align: middle;
+}
+[data-markdown] img.expanded {
+	max-height: none;
+}
+.image-frame {
+	position: relative;
+	display: inline-block;
+	max-width: 100%;
+	vertical-align: middle;
+}
+.expandable-image {
+	cursor: zoom-in;
+}
+.expandable-image.expanded {
+	cursor: zoom-out;
+}
+.image-open-button {
+	position: absolute;
+	top: 6px;
+	right: 6px;
+	width: 24px;
+	min-height: 24px;
+	height: 24px;
+	border: 1px solid var(--vscode-button-border, transparent);
+	border-radius: 4px;
+	color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+	background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+	box-shadow: 0 2px 6px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.35));
+	opacity: 0;
+	pointer-events: none;
+	transition: opacity 80ms ease-out;
+}
+.image-frame:hover .image-open-button,
+.image-open-button:focus-visible {
+	opacity: 1;
+	pointer-events: auto;
+}
+.image-open-button:hover {
+	background: var(--vscode-toolbar-hoverBackground, var(--vscode-editorWidget-background));
+}
+.markdown-image-blocked {
+	font-style: italic;
+	opacity: 0.85;
+}
+.crust-math-display {
+	display: block;
+	margin: 0.5em 0;
+	overflow-x: auto;
+	overflow-y: hidden;
+}

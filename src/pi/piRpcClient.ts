@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import * as vscode from 'vscode';
 import { logCrust, type CrustLogLevel } from '../utils/crustLogger';
 import { errorMessage } from '../utils/errorMessage';
-import { isRpcEvent, isRpcResponse, normalizeSlashCommand, type Model, type RpcEvent, type RpcResponse, type SlashCommand } from './rpcTypes';
+import { isRpcEvent, isRpcResponse, normalizeSlashCommand, type Model, type RpcEvent, type RpcImageContent, type RpcResponse, type SlashCommand } from './rpcTypes';
 
 type PendingRequest = {
 	resolve: (response: RpcResponse) => void;
@@ -156,12 +156,12 @@ export class PiRpcClient implements vscode.Disposable {
 		await this.send({ type: 'set_model', provider: model.provider, modelId: model.id });
 	}
 
-	async prompt(message: string, streamingBehavior?: 'followUp'): Promise<void> {
-		await this.send({ type: 'prompt', message, ...(streamingBehavior ? { streamingBehavior } : {}) });
+	async prompt(message: string, streamingBehavior?: 'followUp', images: readonly RpcImageContent[] = []): Promise<void> {
+		await this.send({ type: 'prompt', message, ...(streamingBehavior ? { streamingBehavior } : {}), ...(images.length ? { images } : {}) });
 	}
 
-	async steer(message: string): Promise<void> {
-		await this.send({ type: 'steer', message });
+	async steer(message: string, images: readonly RpcImageContent[] = []): Promise<void> {
+		await this.send({ type: 'steer', message, ...(images.length ? { images } : {}) });
 	}
 
 	async abort(): Promise<void> {

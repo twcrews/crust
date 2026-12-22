@@ -3,6 +3,7 @@ import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import * as vscode from 'vscode';
 import type { Model } from '../pi/rpcTypes';
+import { extractRestoredPrompt } from './ideContext';
 import { getMessageRole, parseJsonObject } from './messageUtils';
 
 const execFileAsync = promisify(execFile);
@@ -193,4 +194,11 @@ export function getLastModelFromSessionText(text: string, models: Model[]): Mode
 
 function findKnownModel(models: Model[], provider: string, modelId: string): Model | undefined {
 	return models.find((model) => model.provider === provider && model.id === modelId);
+}
+
+/** Finds the Pi fork entry for the `occurrence`-th prompt whose displayed text matches `text`. */
+export function findForkEntryId(forkMessages: readonly { entryId: string; text: string }[], text: string, occurrence: number): string | undefined {
+	const target = text.trim();
+	const matches = forkMessages.filter((message) => extractRestoredPrompt(message.text.trim()).text.trim() === target);
+	return (matches[occurrence] ?? (matches.length === 1 ? matches[0] : undefined))?.entryId;
 }

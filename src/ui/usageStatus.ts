@@ -1,7 +1,9 @@
 import type { UsageStats } from './chatTypes';
 
-export function formatUsageStatus(messages: unknown[], contextWindow: number | undefined): string {
-	return formatUsageStats(getUsageStats(messages), contextWindow);
+export type UsageStatusOptions = { showCost?: boolean };
+
+export function formatUsageStatus(messages: unknown[], contextWindow: number | undefined, options: UsageStatusOptions = {}): string {
+	return formatUsageStats(getUsageStats(messages), contextWindow, options.showCost ?? true);
 }
 
 function getUsageStats(messages: unknown[]): UsageStats {
@@ -35,7 +37,7 @@ function getMessageUsage(message: unknown): Record<string, unknown> | undefined 
 	return typeof candidate === 'object' && candidate !== null ? candidate as Record<string, unknown> : undefined;
 }
 
-function formatUsageStats(stats: UsageStats, contextWindow: number | undefined): string {
+function formatUsageStats(stats: UsageStats, contextWindow: number | undefined, showCost: boolean): string {
 	const parts = [
 		`${formatTokenCount(stats.totalTokens)}`,
 		`${formatTokenCount(stats.input)} in`,
@@ -44,7 +46,9 @@ function formatUsageStats(stats: UsageStats, contextWindow: number | undefined):
 	if (contextWindow) {
 		parts.push(formatContextUsage(stats.contextTokens, contextWindow));
 	}
-	parts.push(formatCost(stats.cost));
+	if (showCost) {
+		parts.push(formatCost(stats.cost));
+	}
 	return `${parts.join(' · ')}`;
 }
 

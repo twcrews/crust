@@ -147,6 +147,11 @@
           "default": false,
           "markdownDescription": "Allow raw HTML in chat Markdown. When disabled, HTML is shown as text. When enabled, HTML is sanitized before rendering."
         },
+        "crust.markdown.allowRemoteImages": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Display remote (`https:`) images in chat Markdown. Disabled by default because loading arbitrary image URLs chosen by the agent can leak data (for example through prompt injection). Workspace images are always displayed. Reopen chat tabs after enabling."
+        },
         "crust.pi.commandPath": {
           "type": "string",
           "default": "pi",
@@ -161,6 +166,11 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "When enabled, opening a Pi session or clicking the Crust editor toolbar button opens a VS Code terminal editor running Pi's native TUI instead of the Crust webview."
+        },
+        "crust.chat.showCost": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show the cumulative session cost (USD) in the usage status below the chat input."
         },
         "crust.chat.lockEditorGroupOnOpen": {
           "type": "boolean",
@@ -214,6 +224,7 @@
   },
   "dependencies": {
     "dompurify": "^3.4.7",
+    "katex": "^0.16.47",
     "markdown-it": "^14.1.1"
   }
 }

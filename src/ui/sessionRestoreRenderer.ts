@@ -2,6 +2,7 @@ import { isToolResult } from '../pi/rpcTypes';
 import { createId, getAbortMessage, isAbortedAssistantMessage, truncate } from './chatPanelUtils';
 import { extractRestoredPrompt } from './ideContext';
 import { getBlockText, getBlockType, getMessageContent, getMessageRole, getMessageText } from './messageUtils';
+import { getMessageImages } from './promptImages';
 import { getToolBody, getToolHeaderDetail, getToolResultText, isRenderableTool } from './toolUtils';
 
 type PostFn = (message: unknown) => void;
@@ -44,7 +45,8 @@ function restoreMessage(
 		const restoredPrompt = extractRestoredPrompt(getMessageText(message).trim());
 		const slashCommandLabel = restoredPrompt.skillLabel ?? getSlashCommandLabel(restoredPrompt.text);
 		const checkpointId = promptIndex === undefined ? undefined : getCheckpointIdForPrompt?.(promptIndex, restoredPrompt.text);
-		if (restoredPrompt.text || slashCommandLabel) {
+		const images = getMessageImages(message);
+		if (restoredPrompt.text || slashCommandLabel || images.length) {
 			post({
 				type: 'addMessage',
 				id: createId('user'),
@@ -53,8 +55,9 @@ function restoreMessage(
 				ideContextLabel: restoredPrompt.ideContextLabel,
 				slashCommandLabel,
 				checkpointId,
+				...(images.length ? { images } : {}),
 			});
-			return slashCommandLabel ?? restoredPrompt.text;
+			return slashCommandLabel ?? (restoredPrompt.text || undefined);
 		}
 		return undefined;
 	}

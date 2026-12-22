@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 import * as vscode from 'vscode';
 import { PiRpcClient } from '../pi/piRpcClient';
 import { isRpcEvent, isRpcResponse, isSlashCommand, isToolResult, normalizeSlashCommand } from '../pi/rpcTypes';
-import { formatErrorForChat, getAssistantErrorMessage, getLastModelFromSessionText } from '../ui/chatPanelUtils';
+import { findForkEntryId, formatErrorForChat, getAssistantErrorMessage, getLastModelFromSessionText } from '../ui/chatPanelUtils';
 import { createConversationState } from '../ui/conversationState';
 import { buildPromptWithIdeContext, extractRestoredPrompt, formatSelectionRange, getIdeContext } from '../ui/ideContext';
 import { getMessageContent, getBlockText, getBlockType, getEntryTimestamp, getMessageRole, getMessageText, getMessageTimestamp, parseJsonObject } from '../ui/messageUtils';
@@ -17,6 +17,9 @@ import { getPathSuggestions } from '../ui/pathAutocomplete';
 import { countLines, hashContent, ReversionManager } from '../ui/reversionManager';
 import { getSessionDirectoryForCwd, listSessions, listSessionsForCwd } from '../ui/sessionHistory';
 import { getChatWebviewHtml } from '../ui/chatWebview';
+import { getMessageImages, loadPromptImageFiles, parsePromptImages, resolveImageOpenTarget, toRpcImages } from '../ui/promptImages';
+import { markdownItImages, resolveImageSource } from '../webview/markdownImages';
+import { markdownItMath } from '../webview/markdownMath';
 import { parseWebviewMessage } from '../ui/chatTypes';
 import { getToolBody, getToolHeaderDetail, getToolPath, getToolResultText, isFileTool, isRenderableTool } from '../ui/toolUtils';
 import { formatUsageStatus } from '../ui/usageStatus';
@@ -98,6 +101,7 @@ suite('Pi RPC client', () => {
 		const client = new PiRpcClient(undefined);
 		const testable = client as unknown as TestableClient;
 		const sentTypes: string[] = [];
+		const sentCommands: Record<string, unknown>[] = [];
 
 		testable.start = async () => {
 			testable.process = {
@@ -105,6 +109,7 @@ suite('Pi RPC client', () => {
 					write: (payload, callback) => {
 						const command = JSON.parse(payload) as { id: string; type: string };
 						sentTypes.push(command.type);
+						sentCommands.push(command);
 						callback();
 						testable.handleStdout(`${JSON.stringify({ type: 'response', id: command.id, command: command.type, success: true })}\n`);
 					},
@@ -114,8 +119,13 @@ suite('Pi RPC client', () => {
 
 		await client.steer('adjust course');
 		await client.abort();
+		await client.prompt('describe', undefined, [{ type: 'image', data: 'AAAA', mimeType: 'image/png' }]);
+		await client.steer('look', [{ type: 'image', data: 'BBBB', mimeType: 'image/jpeg' }]);
 
-		assert.deepStrictEqual(sentTypes, ['steer', 'abort']);
+		assert.deepStrictEqual(sentTypes, ['steer', 'abort', 'prompt', 'steer']);
+		assert.strictEqual('images' in sentCommands[0], false);
+		assert.deepStrictEqual(sentCommands[2].images, [{ type: 'image', data: 'AAAA', mimeType: 'image/png' }]);
+		assert.deepStrictEqual(sentCommands[3].images, [{ type: 'image', data: 'BBBB', mimeType: 'image/jpeg' }]);
 	});
 
 	test('returns compact response data from Pi RPC', async () => {
@@ -293,8 +303,21 @@ suite('Slash commands', () => {
 
 suite('Webview message parsing', () => {
 	test('accepts known webview messages and normalizes optional fields', () => {
-		assert.deepStrictEqual(parseWebviewMessage({ type: 'submit', text: 'hello' }), { type: 'submit', text: 'hello', includeIdeContext: false });
-		assert.deepStrictEqual(parseWebviewMessage({ type: 'submit', text: 'hello', includeIdeContext: true }), { type: 'submit', text: 'hello', includeIdeContext: true });
+		assert.deepStrictEqual(parseWebviewMessage({ type: 'submit', text: 'hello' }), { type: 'submit', text: 'hello', includeIdeContext: false, images: [] });
+		assert.deepStrictEqual(parseWebviewMessage({ type: 'submit', text: 'hello', includeIdeContext: true }), { type: 'submit', text: 'hello', includeIdeContext: true, images: [] });
+		assert.deepStrictEqual(
+			parseWebviewMessage({ type: 'submit', text: '', images: [{ data: 'iVBORw0KGgo=', mimeType: 'image/png', name: 'shot.png' }, { data: 'not base64!', mimeType: 'image/png' }, { data: 'AAAA', mimeType: 'image/svg+xml' }, 'bad'] }),
+			{ type: 'submit', text: '', includeIdeContext: false, images: [{ data: 'iVBORw0KGgo=', mimeType: 'image/png', name: 'shot.png' }] },
+		);
+		assert.deepStrictEqual(parseWebviewMessage({ type: 'steer', text: 'x', images: [{ data: 'AAAA', mimeType: 'image/webp' }] }), { type: 'steer', text: 'x', images: [{ data: 'AAAA', mimeType: 'image/webp' }] });
+		assert.deepStrictEqual(parseWebviewMessage({ type: 'pickImages' }), { type: 'pickImages' });
+		assert.deepStrictEqual(parseWebviewMessage({ type: 'forkFromPrompt', text: 'Qn plus', occurrence: 1 }), { type: 'forkFromPrompt', text: 'Qn plus', occurrence: 1, images: [] });
+		assert.deepStrictEqual(parseWebviewMessage({ type: 'forkFromPrompt', text: 'x', occurrence: -3, checkpointId: 'cp-1' }), { type: 'forkFromPrompt', text: 'x', occurrence: 0, images: [], checkpointId: 'cp-1' });
+		assert.deepStrictEqual(parseWebviewMessage({ type: 'resetDialogResponse', requestId: 3, action: 'alternate' }), { type: 'resetDialogResponse', requestId: 3, action: 'alternate' });
+		assert.deepStrictEqual(parseWebviewMessage({ type: 'openImage', source: 'branding/icon.png' }), { type: 'openImage', source: 'branding/icon.png' });
+		assert.strictEqual(parseWebviewMessage({ type: 'openImage', source: ' ' }), undefined);
+		assert.strictEqual(parseWebviewMessage({ type: 'forkFromPrompt' }), undefined);
+		assert.deepStrictEqual(parseWebviewMessage({ type: 'attachImageUris', uris: ['file:///tmp/a.png', 3] }), { type: 'attachImageUris', uris: ['file:///tmp/a.png'] });
 		assert.deepStrictEqual(parseWebviewMessage({ type: 'selectModel' }), { type: 'selectModel', modelKey: undefined });
 		assert.deepStrictEqual(parseWebviewMessage({ type: 'openProjectFile', path: 'src/ui/chatPanel.ts:12' }), { type: 'openProjectFile', path: 'src/ui/chatPanel.ts:12' });
 		assert.deepStrictEqual(parseWebviewMessage({ type: 'validateFileReferences', requestId: 1, references: ['src/ui/chatPanel.ts', 2] }), { type: 'validateFileReferences', requestId: 1, references: ['src/ui/chatPanel.ts'] });
@@ -460,6 +483,103 @@ suite('Streaming event renderer', () => {
 		assert.strictEqual(state.isStreaming, false);
 		assert.strictEqual(state.activeToolCallIds.size, 0);
 		assert.ok(posts.some((post) => (post as { text?: string; secondary?: boolean }).text === '_Stopped by user_' && (post as { secondary?: boolean }).secondary));
+	});
+});
+
+suite('Prompt images', () => {
+	test('limits image count and extracts image blocks from session messages', () => {
+		const many = Array.from({ length: 12 }, () => ({ data: 'AAAA', mimeType: 'image/png' }));
+		assert.strictEqual(parsePromptImages(many).length, 10);
+		assert.deepStrictEqual(parsePromptImages('nope'), []);
+		assert.deepStrictEqual(toRpcImages([{ data: 'AAAA', mimeType: 'image/png', name: 'a.png' }]), [{ type: 'image', data: 'AAAA', mimeType: 'image/png' }]);
+		assert.deepStrictEqual(getMessageImages({ role: 'user', content: [
+			{ type: 'text', text: 'hi' },
+			{ type: 'image', data: 'AAAA', mimeType: 'image/png' },
+			{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'BBBB' } },
+			{ type: 'image', data: 'CCCC', mimeType: 'text/html' },
+		] }), [{ data: 'AAAA', mimeType: 'image/png' }, { data: 'BBBB', mimeType: 'image/jpeg' }]);
+		assert.deepStrictEqual(getMessageImages({ role: 'user', content: 'text only' }), []);
+	});
+
+	test('loads supported image files and reports unsupported ones', async () => {
+		const dir = await mkdtemp(join(tmpdir(), 'crust-images-'));
+		try {
+			await writeFile(join(dir, 'shot.PNG'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+			await writeFile(join(dir, 'notes.txt'), 'hello');
+			const { images, errors } = await loadPromptImageFiles([join(dir, 'shot.PNG'), join(dir, 'notes.txt'), join(dir, 'missing.png')]);
+			assert.deepStrictEqual(images, [{ data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'), mimeType: 'image/png', name: 'shot.PNG' }]);
+			assert.strictEqual(errors.length, 2);
+			assert.match(errors[0], /notes\.txt: unsupported image type/);
+			assert.match(errors[1], /missing\.png/);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test('resolves image sources to open in a tab or the browser', () => {
+		assert.deepStrictEqual(resolveImageOpenTarget('branding/icon.png', '/repo'), { kind: 'file', path: resolve('/repo', 'branding/icon.png') });
+		assert.deepStrictEqual(resolveImageOpenTarget('../a%20b.png?x=1', '/repo/sub'), { kind: 'file', path: resolve('/repo/sub', '../a b.png') });
+		assert.deepStrictEqual(resolveImageOpenTarget('/abs/x.png', '/repo'), { kind: 'file', path: '/abs/x.png' });
+		assert.deepStrictEqual(resolveImageOpenTarget('https://example.com/a.png', '/repo'), { kind: 'external', url: 'https://example.com/a.png' });
+		assert.deepStrictEqual(resolveImageOpenTarget('data:image/png;base64,AAAA', '/repo'), { kind: 'data', image: { mimeType: 'image/png', data: 'AAAA' } });
+		assert.strictEqual(resolveImageOpenTarget('data:text/html;base64,AAAA', '/repo'), undefined);
+		assert.strictEqual(resolveImageOpenTarget('javascript:alert(1)', '/repo'), undefined);
+		assert.strictEqual(resolveImageOpenTarget('relative.png', undefined), undefined);
+	});
+
+	test('restores user images, including image-only prompts', () => {
+		const posts: Record<string, unknown>[] = [];
+		restoreSessionMessages([
+			{ role: 'user', content: [{ type: 'image', data: 'AAAA', mimeType: 'image/png' }] },
+			{ role: 'user', content: [{ type: 'text', text: 'What is this?' }, { type: 'image', data: 'BBBB', mimeType: 'image/gif' }] },
+		], undefined, (message) => posts.push(message as Record<string, unknown>), () => undefined);
+		assert.deepStrictEqual(posts.map((post) => [post.text, post.images]), [
+			['', [{ data: 'AAAA', mimeType: 'image/png' }]],
+			['What is this?', [{ data: 'BBBB', mimeType: 'image/gif' }]],
+		]);
+	});
+
+	test('wires paste, drop, picker, pending thumbnails, and message images into the webview', async () => {
+		const imagesSource = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.images.js'), 'utf8');
+		const mainSource = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.main.js'), 'utf8');
+		const html = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview.html'), 'utf8');
+		assert.match(imagesSource, /prompt\.addEventListener\("paste"/);
+		assert.match(imagesSource, /form\.addEventListener\("drop"[\s\S]*type: "attachImageUris"/);
+		assert.match(imagesSource, /attachImage\.addEventListener\("click"[\s\S]*type: "pickImages"/);
+		assert.match(imagesSource, /function createImageDataUrl\(image\)[\s\S]*PROMPT_IMAGE_MIME_TYPES\.includes\(image\.mimeType\)/);
+		assert.match(mainSource, /vscode\.postMessage\(\{ type: "submit", text, images,/);
+		assert.match(mainSource, /vscode\.postMessage\(\{ type: "steer", text, images \}\)/);
+		assert.match(mainSource, /case "addPromptImages":[\s\S]*addPendingPromptImages\(message\.images\)/);
+		assert.ok(html.includes('id="prompt-images"'));
+		assert.ok(html.includes('id="attach-image"'));
+		assert.match(imagesSource, /function enhanceMarkdownImages\(element\)[\s\S]*createImageFrame\(null, img\.dataset\.originalSrc/);
+		assert.match(imagesSource, /button\.className = "image-open-button";[\s\S]*type: "openImage", source: openSource/);
+		assert.match(mainSource, /case "setPrompt":[\s\S]*setPromptDraft\(message\.text, message\.images\)/);
+	});
+});
+
+suite('Fork from prompt', () => {
+	test('matches fork entries by displayed prompt text and occurrence', () => {
+		const forkMessages = [
+			{ entryId: 'a', text: 'Bonjour' },
+			{ entryId: 'b', text: '<ide_context>\nFile: src/a.ts\n</ide_context>\n\nQn plus, test' },
+			{ entryId: 'c', text: 'Bonjour' },
+		];
+		assert.strictEqual(findForkEntryId(forkMessages, 'Qn plus, test', 0), 'b');
+		assert.strictEqual(findForkEntryId(forkMessages, 'Bonjour', 0), 'a');
+		assert.strictEqual(findForkEntryId(forkMessages, 'Bonjour', 1), 'c');
+		assert.strictEqual(findForkEntryId(forkMessages, 'Bonjour', 5), undefined);
+		assert.strictEqual(findForkEntryId(forkMessages, 'missing', 0), undefined);
+	});
+
+	test('renders fork buttons on user prompts and opens the fork in a new panel', async () => {
+		const renderingSource = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.rendering.js'), 'utf8');
+		const panelSource = await readFile(resolve(__dirname, '..', '..', 'src', 'ui', 'chatPanel.ts'), 'utf8');
+		assert.match(renderingSource, /if \(text \|\| attachedImages\.length\) \{[\s\S]*createForkPromptButton\(element, attachedImages\)/);
+		assert.match(renderingSource, /type: "forkFromPrompt", text, occurrence: Math\.max\(occurrence, 0\), images/);
+		assert.match(panelSource, /CrustChatPanel\.open\(this\.context, undefined, false, \{ sessionPath, entryId, promptText: text, images \}, this\.panel\.viewColumn/);
+		assert.match(panelSource, /if \(this\.forkRequest\) \{\s*forked = await this\.forkFromRequest/);
+		assert.match(panelSource, /type: 'setPrompt', text: this\.forkRequest\.promptText, images: this\.forkRequest\.images/);
 	});
 });
 
@@ -979,6 +1099,10 @@ suite('Usage status formatting', () => {
 	test('falls back to component token totals when totalTokens is absent', () => {
 		assert.strictEqual(formatUsageStatus([{ usage: { input: 10, output: 5, cacheRead: 3, cacheWrite: 2 } }], undefined), '20 · 10 in · 5 out · $0.00');
 	});
+
+	test('omits cost when showCost is disabled', () => {
+		assert.strictEqual(formatUsageStatus([{ usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.5 } } }], 100, { showCost: false }), '15 · 10 in · 5 out · 15%/100');
+	});
 });
 
 suite('Path autocomplete', () => {
@@ -1093,6 +1217,33 @@ suite('Session history', () => {
 	});
 });
 
+suite('Webview Markdown math and images', () => {
+	const MarkdownIt = require('markdown-it') as typeof import('markdown-it');
+	const imageSettings = { allowRemoteImages: false, localResourceBaseUri: 'https://file%2B.vscode-resource.vscode-cdn.net', cwd: '/repo/project' };
+	const md = new MarkdownIt({ linkify: true }).use(markdownItMath).use(markdownItImages, () => imageSettings);
+
+	test('renders TeX delimiters as math placeholders without treating currency as math', () => {
+		assert.match(md.render('Inline $E = mc^2$ here'), /<span class="crust-math" data-math="E = mc\^2" data-math-display="false">\$E = mc\^2\$<\/span>/);
+		assert.match(md.render('Paren \\(a^2\\) form'), /<span class="crust-math" data-math="a\^2" data-math-display="false">/);
+		assert.match(md.render('$$\\frac{1}{3}$$'), /<div class="crust-math crust-math-display" data-math="\\frac\{1\}\{3\}" data-math-display="true">/);
+		assert.match(md.render('Text\n\\[\na+b\n\\]\nafter'), /<div class="crust-math crust-math-display" data-math="a\+b" data-math-display="true">/);
+		assert.strictEqual(md.render('Costs $5 and $10 dollars').trim(), '<p>Costs $5 and $10 dollars</p>');
+		assert.strictEqual(md.render('`$x$` code').trim(), '<p><code>$x$</code> code</p>');
+		assert.match(md.render('$<script>$'), /data-math="&lt;script&gt;"/);
+	});
+
+	test('maps local images to webview URIs and blocks remote images unless allowed', () => {
+		assert.match(md.render('![icon](branding/icon.png)'), /<img src="https:\/\/file%2B\.vscode-resource\.vscode-cdn\.net\/repo\/project\/branding\/icon\.png" alt="icon"/);
+		assert.match(md.render('![up](../other/x.png?raw=1)'), /src="https:\/\/file%2B\.vscode-resource\.vscode-cdn\.net\/repo\/other\/x\.png"/);
+		assert.match(md.render('![web](https://example.com/a.png)'), /<a class="markdown-image-blocked" href="https:\/\/example\.com\/a\.png"[^>]*>🖼 web<\/a>/);
+		assert.deepStrictEqual(resolveImageSource('C:\\repo\\a.png', imageSettings), { kind: 'local', src: 'https://file%2B.vscode-resource.vscode-cdn.net/C%3A/repo/a.png', original: 'C:\\repo\\a.png' });
+		assert.strictEqual(resolveImageSource('http://example.com/a.png', { ...imageSettings, allowRemoteImages: true }).kind, 'blocked');
+		assert.strictEqual(resolveImageSource('javascript:alert(1)', imageSettings).kind, 'blocked');
+		assert.strictEqual(resolveImageSource('data:image/png;base64,AAAA', imageSettings).kind, 'data');
+		assert.strictEqual(resolveImageSource('https://example.com/a.png', { ...imageSettings, allowRemoteImages: true }).kind, 'remote');
+	});
+});
+
 suite('Webview HTML and nonce generation', () => {
 	test('ranks slash command autocomplete fuzzily and formats sourceInfo metadata', async () => {
 		const source = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.autocomplete.js'), 'utf8');
@@ -1127,27 +1278,37 @@ suite('Webview HTML and nonce generation', () => {
 	test('renders user messages with context labels and markdown bodies', async () => {
 		const source = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.rendering.js'), 'utf8');
 
-		assert.match(source, /function renderUserMessage\(element, text, ideContextLabel, slashCommandLabel, checkpointId\)[\s\S]*appendMessageContext\(element, ideContextLabel, ideContextLabel, createEyeIcon\(\)\);/);
+		assert.match(source, /function renderUserMessage\(element, text, ideContextLabel, slashCommandLabel, checkpointId, images\)[\s\S]*appendMessageContext\(element, ideContextLabel, ideContextLabel, createEyeIcon\(\)\);/);
 		assert.match(source, /slashCommandLabel\.startsWith\("\/skill:"\) \? "Skill: " \+ slashCommandLabel\.slice\(7\) : "Slash command: " \+ slashCommandLabel/);
 		assert.match(source, /if \(text\) \{[\s\S]*setMarkdownContent\(body, text\);[\s\S]*\}/);
 		assert.match(source, /element\.classList\.contains\("user"\)[\s\S]*setMarkdownContent\(body, \(body\.dataset\.markdown \?\? ""\) \+ text\);[\s\S]*initUserMessageToggle\(element\);/);
 	});
 
-	test('renders checkpoint reset buttons on user messages with checkpoints', async () => {
+	test('renders fork buttons on user messages and forwards their checkpoint for code revert offers', async () => {
 		const source = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.rendering.js'), 'utf8');
 		const mainSource = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.main.js'), 'utf8');
 		const css = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.messages.css'), 'utf8');
+		const html = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview.html'), 'utf8');
 
-		assert.match(source, /if \(checkpointId\) \{[\s\S]*element\.dataset\.checkpointId = checkpointId;[\s\S]*createResetCheckpointButton\(checkpointId\)/);
-		assert.match(source, /button\.className = "reset-checkpoint-button";[\s\S]*button\.title = "Reset code to this point";[\s\S]*aria-label", "Reset code to this point"/);
-		assert.match(source, /button\.blur\(\);[\s\S]*vscode\.postMessage\(\{ type: "requestResetToCheckpoint", checkpointId \}\);/);
-		assert.match(mainSource, /addMessage\(message\.id[\s\S]*message\.compaction === true, message\.checkpointId \?\? ""\);/);
-		assert.match(mainSource, /!previousModalFocus\.classList\.contains\("reset-checkpoint-button"\)[\s\S]*previousModalFocus\.focus\(\)/);
-		assert.match(css, /\.reset-checkpoint-button \{[\s\S]*position: absolute;[\s\S]*right: -9px;[\s\S]*bottom: -9px;/);
-		assert.match(css, /\.reset-checkpoint-button \{[\s\S]*linear-gradient\(var\(--vscode-button-secondaryBackground[\s\S]*var\(--vscode-editorWidget-background/);
-		assert.match(css, /\.user:hover \.reset-checkpoint-button,[\s\S]*\.reset-checkpoint-button:focus-visible \{[\s\S]*opacity: 1;/);
-		assert.match(css, /\.reset-checkpoint-button:hover \{[\s\S]*linear-gradient\(var\(--vscode-list-activeSelectionBackground[\s\S]*var\(--vscode-editorWidget-background[\s\S]*opacity: 1 !important;/);
-		assert.doesNotMatch(css, /\.user:focus-within \.reset-checkpoint-button/);
+		assert.match(source, /if \(checkpointId\) \{\s*element\.dataset\.checkpointId = checkpointId;\s*\}/);
+		assert.doesNotMatch(source, /reset-checkpoint-button/);
+		assert.match(source, /button\.className = "fork-prompt-button";/);
+		assert.match(source, /button\.blur\(\);[\s\S]*type: "forkFromPrompt"[\s\S]*checkpointId: element\.dataset\.checkpointId \|\| undefined/);
+		assert.match(mainSource, /addMessage\(message\.id[\s\S]*message\.compaction === true, message\.checkpointId \?\? "", Array\.isArray\(message\.images\) \? message\.images : \[\]\);/);
+		assert.match(mainSource, /!previousModalFocus\.classList\.contains\("fork-prompt-button"\)[\s\S]*previousModalFocus\.focus\(\)/);
+		assert.match(mainSource, /modalAlternate\.hidden = !message\.alternateLabel;/);
+		assert.match(mainSource, /modalAlternate\.addEventListener\("click", \(\) => respondToModal\("alternate"\)\);/);
+		assert.match(html, /<button id="modal-alternate" class="modal-button secondary" type="button" hidden><\/button>/);
+		assert.match(css, /\.fork-prompt-button \{[\s\S]*position: absolute;[\s\S]*right: -9px;[\s\S]*bottom: -9px;/);
+		assert.match(css, /\.user:hover \.fork-prompt-button,\s*\.fork-prompt-button:focus-visible \{[\s\S]*opacity: 1;/);
+	});
+
+	test('offers to revert tracked code changes only when forking past file changes', async () => {
+		const panelSource = await readFile(resolve(__dirname, '..', '..', 'src', 'ui', 'chatPanel.ts'), 'utf8');
+		assert.match(panelSource, /if \(checkpointId && !await this\.offerCodeRevertBeforeFork\(checkpointId\)\) \{\s*return;/);
+		assert.match(panelSource, /if \(!plan\.affectedFiles\.length && !plan\.conflicts\.length\) \{\s*return true;/);
+		assert.match(panelSource, /confirmLabel: 'Fork and Revert Code',\s*alternateLabel: 'Fork Only',\s*cancelLabel: 'Cancel'/);
+		assert.match(panelSource, /applyResetPlan\(plan\)[\s\S]*postResetRestoreState\(appliedPlan\.safetyCheckpointId\)/);
 	});
 
 	test('renders restore-before-reset banner for safety checkpoints', async () => {
@@ -1194,7 +1355,7 @@ suite('Webview HTML and nonce generation', () => {
 		const css = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.messages.css'), 'utf8');
 		const mainSource = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.main.js'), 'utf8');
 
-		assert.match(mainSource, /addMessage\(message\.id[\s\S]*message\.compaction === true, message\.checkpointId \?\? ""\);/);
+		assert.match(mainSource, /addMessage\(message\.id[\s\S]*message\.compaction === true, message\.checkpointId \?\? "", Array\.isArray\(message\.images\) \? message\.images : \[\]\);/);
 		assert.match(source, /function renderCompactionMessage\(element, text\)[\s\S]*setMarkdownContent\(body, previewText \|\| fullText\);[\s\S]*Show full compaction/);
 		assert.match(source, /function getCompactionPreviewText\(markdown\) \{\s*return markdown\.replace\(\/\\r\\n\/g, "\\n"\)\.split\("\\n", 1\)\[0\]\.trim\(\);\s*\}/);
 		assert.match(css, /\.message\.compaction-message \{[\s\S]*border-radius: 10px;[\s\S]*background: var\(--vscode-editor-inactiveSelectionBackground\);/);
@@ -1215,7 +1376,7 @@ suite('Webview HTML and nonce generation', () => {
 		const loggingSource = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.logging.js'), 'utf8');
 
 		assert.match(mainSource, /function parseExtensionMessage\(value\) \{[\s\S]*typeof value\.type !== "string"[\s\S]*return null;/);
-		assert.match(mainSource, /case "markdownSettings":[\s\S]*allowRawHtml: value\.allowRawHtml === true/);
+		assert.match(mainSource, /case "markdownSettings":[\s\S]*allowRawHtml: value\.allowRawHtml === true, allowRemoteImages: value\.allowRemoteImages === true/);
 		assert.match(mainSource, /case "chatSettings":[\s\S]*includeIdeContextByDefault: value\.includeIdeContextByDefault === true/);
 		assert.match(mainSource, /const message = parseExtensionMessage\(event\.data\);[\s\S]*Ignored invalid extension message[\s\S]*"warn"/);
 		assert.match(loggingSource, /function logWebview\(message, details, level = "info"\)/);
@@ -1231,7 +1392,7 @@ suite('Webview HTML and nonce generation', () => {
 
 		assert.match(html, /<button id="submit" type="submit"/);
 		assert.match(html, /<svg class="stop-icon"/);
-		assert.match(source, /vscode\.postMessage\(\{ type: "steer", text \}\);/);
+		assert.match(source, /vscode\.postMessage\(\{ type: "steer", text, images \}\);/);
 		assert.match(source, /vscode\.postMessage\(\{ type: "cancel" \}\);/);
 		assert.match(source, /document\.addEventListener\("keydown", \(event\) => \{[\s\S]*event\.key\.toLowerCase\(\) !== "c"[\s\S]*!event\.ctrlKey[\s\S]*!piProcessing[\s\S]*hasCopyableSelection\(\)[\s\S]*requestCancelCurrentTask\("keyboard"\);/);
 		assert.match(source, /function hasCopyableSelection\(\) \{[\s\S]*prompt\.selectionStart !== prompt\.selectionEnd[\s\S]*window\.getSelection\(\);[\s\S]*!selection\.isCollapsed/);
@@ -1246,7 +1407,7 @@ suite('Webview HTML and nonce generation', () => {
 		const stateSource = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.state.js'), 'utf8');
 
 		assert.match(stateSource, /let promptHistory = Array\.isArray\(persistedWebviewState\.promptHistory\)/);
-		assert.match(mainSource, /recordPromptHistory\(text\);[\s\S]*if \(!piProcessing && runSlashCommand\(text\)\)/);
+		assert.match(mainSource, /recordPromptHistory\(text\);[\s\S]*if \(!piProcessing && images\.length === 0 && runSlashCommand\(text\)\)/);
 		assert.match(mainSource, /if \(handleSlashAutocompleteKeydown\(event\)\) \{[\s\S]*return;[\s\S]*\}[\s\S]*if \(handlePromptHistoryKeydown\(event\)\)/);
 		assert.match(mainSource, /if \(event\.key === "ArrowUp"\) \{[\s\S]*!isCursorBeforePromptText\(\)[\s\S]*setPromptFromHistory\(promptHistoryCursor - 1\);/);
 		assert.match(mainSource, /if \(!isCursorAfterPromptText\(\) \|\| promptHistoryCursor >= promptHistory\.length\) \{[\s\S]*setPromptFromHistory\(promptHistoryCursor \+ 1\);/);
@@ -1260,10 +1421,12 @@ suite('Webview HTML and nonce generation', () => {
 		const properties = packageJson.contributes?.configuration?.properties;
 
 		assert.strictEqual(properties?.['crust.markdown.allowRawHtml']?.default, false);
+		assert.strictEqual(properties?.['crust.markdown.allowRemoteImages']?.default, false);
 		assert.strictEqual(properties?.['crust.pi.commandPath']?.default, 'pi');
 		assert.strictEqual(properties?.['crust.chat.includeIdeContextByDefault']?.default, false);
 		assert.strictEqual(properties?.['crust.chat.useTerminalViewByDefault']?.default, false);
 		assert.strictEqual(properties?.['crust.chat.lockEditorGroupOnOpen']?.default, true);
+		assert.strictEqual(properties?.['crust.chat.showCost']?.default, true);
 		assert.strictEqual(properties?.['crust.pi.defaultModel']?.default, '');
 		assert.strictEqual(properties?.['crust.session.restoreOnReload']?.default, true);
 	});
@@ -1328,6 +1491,22 @@ suite('Webview HTML and nonce generation', () => {
 		assert.match(explorerSource, /window\.addEventListener\('message', \(event\) => \{[\s\S]*sessions\.innerHTML = message\.html;[\s\S]*attachSessionListeners\(\);/);
 		assert.match(explorerSource, /CrustTerminalView\.focusSession\(session\.path\)/);
 		assert.match(explorerSource, /getUseTerminalViewByDefaultSetting\(\)/);
+		assert.match(explorerSource, /const deleteButton = isOpen \? '' : `<button type="button" class="delete-session"/);
+		assert.match(explorerSource, /type: 'deleteSession', path: button\.dataset\.path/);
+		assert.match(explorerSource, /if \(await confirmAndDeleteSession\(session, CrustChatPanel\.getAllOpenSessionPaths\(\)\)\)/);
+	});
+
+	test('opens new chats in new tabs and deletes sessions through a guarded trash flow', async () => {
+		const panelSource = await readFile(resolve(__dirname, '..', '..', 'src', 'ui', 'chatPanel.ts'), 'utf8');
+		const deletionSource = await readFile(resolve(__dirname, '..', '..', 'src', 'ui', 'sessionDeletion.ts'), 'utf8');
+		assert.match(panelSource, /case 'newChat':\s*await CrustChatPanel\.open\(this\.context, undefined, true, undefined, this\.panel\.viewColumn/);
+		assert.match(panelSource, /static async newSession\(context: vscode\.ExtensionContext\): Promise<void> \{[\s\S]*?await CrustChatPanel\.open\(context, undefined, true,/);
+		assert.match(panelSource, /case 'new':\s*await this\.newChat\(\);/);
+		assert.match(deletionSource, /if \(openSessionPaths\.has\(session\.path\)\) \{[\s\S]*?return false;/);
+		assert.match(deletionSource, /\{ modal: true,[\s\S]*?deleteLabel/);
+		assert.match(deletionSource, /vscode\.workspace\.fs\.delete\(vscode\.Uri\.file\(session\.path\), \{ useTrash: true \}\)/);
+		assert.match(deletionSource, /buttons: isOpen \? \[\] : \[deleteButton\]/);
+		assert.match(deletionSource, /quickPick\.onDidTriggerItemButton/);
 	});
 
 	test('wires follow chat controls to guarded autoscroll state', async () => {
@@ -1361,7 +1540,7 @@ suite('Webview HTML and nonce generation', () => {
 		assert.match(mainSource, /function focusPrompt\(\) \{\s*prompt\.focus\(\);\s*\}/);
 		assert.match(mainSource, /window\.setTimeout\(focusPrompt, 0\);[\s\S]*window\.setTimeout\(focusPrompt, 50\);/);
 		assert.match(mainSource, /focusPromptSoon\(\);[\s\S]*case "focusPrompt":\s*focusPromptSoon\(\);/);
-		assert.match(panelSource, /const chatPanel = new CrustChatPanel\(context, panel, sessionPath, startNewSession\);[\s\S]*chatPanel\.focusPrompt\(\);/);
+		assert.match(panelSource, /const chatPanel = new CrustChatPanel\(context, panel, sessionPath, startNewSession, forkRequest\);[\s\S]*chatPanel\.focusPrompt\(\);/);
 		assert.doesNotMatch(panelSource, /currentPanel/);
 		assert.match(panelSource, /private focusPrompt\(\): void \{\s*this\.post\(\{ type: 'focusPrompt' \}\);\s*\}/);
 	});
@@ -1371,7 +1550,7 @@ suite('Webview HTML and nonce generation', () => {
 		const css = await readFile(resolve(__dirname, '..', '..', 'media', 'chatWebview', 'chatWebview.markdown.css'), 'utf8');
 
 		assert.match(source, /element\.innerHTML = window\.crustMarkdown\.render\(markdown\);/);
-		assert.match(source, /function enhanceRenderedMarkdown\(element\)[\s\S]*enhanceTaskListItems\(element\);[\s\S]*wrapCodeBlocks\(element\);[\s\S]*wrapTables\(element\);[\s\S]*hardenLinks\(element\);[\s\S]*convertRenderedFileReferenceLinks\(element\);[\s\S]*linkifyProjectFileReferences\(element\);/);
+		assert.match(source, /function enhanceRenderedMarkdown\(element\)[\s\S]*renderMath\(element\);[\s\S]*enhanceTaskListItems\(element\);[\s\S]*wrapCodeBlocks\(element\);[\s\S]*wrapTables\(element\);[\s\S]*hardenLinks\(element\);[\s\S]*convertRenderedFileReferenceLinks\(element\);[\s\S]*linkifyProjectFileReferences\(element\);/);
 		assert.match(source, /function convertRenderedFileReferenceLinks\(element\)[\s\S]*querySelectorAll\("a\[href\]"\)[\s\S]*isExistingFileReference\(reference\)[\s\S]*queueFileReferenceValidation\(reference\)[\s\S]*link\.replaceWith\(createProjectFileLink\(reference\)\);/);
 		assert.match(source, /function setMarkdownSettings\(settings\)[\s\S]*setAllowRawHtml\(settings\.allowRawHtml === true\)[\s\S]*querySelectorAll\("\[data-markdown\]"\)/);
 		assert.match(source, /function setChatSettings\(settings\)[\s\S]*includeIdeContextByDefault = settings\.includeIdeContextByDefault === true/);
@@ -1398,9 +1577,12 @@ suite('Webview HTML and nonce generation', () => {
 		const html = getChatWebviewHtml(extensionUri, webview);
 		assert.ok(html.includes('vscode-resource:'));
 		assert.match(html, /chatWebview\.base\.css\?v=[^\"]+/);
-		assert.ok(html.includes('window.crustInitialSettings = {"allowRawHtml":false,"includeIdeContextByDefault":false,"initialSessionLoading":false}'));
+		assert.ok(html.includes('window.crustInitialSettings = {"allowRawHtml":false,"includeIdeContextByDefault":false,"initialSessionLoading":false,"allowRemoteImages":false,"localResourceBaseUri":"vscode-webview:'));
+		assert.match(html, /img-src vscode-resource: data:; style-src vscode-resource:; font-src vscode-resource:;/);
+		assert.match(html, /generated\/katex\/katex\.min\.css\?v=[^\"]+/);
 		assert.match(html, /generated\/markdown-it\.bundle\.js\?v=[^\"]+/);
 		assert.ok(html.indexOf('generated/markdown-it.bundle.js') < html.indexOf('chatWebview.rendering.js'));
+		assert.ok(html.indexOf('chatWebview.images.js') < html.indexOf('chatWebview.main.js'));
 		assert.match(html, /chatWebview\.main\.js\?v=[^\"]+/);
 		assert.ok(html.includes('branding/icon.svg'));
 		assert.ok(html.includes('Ask Pi to inspect your workspace'));
@@ -1412,7 +1594,11 @@ suite('Webview HTML and nonce generation', () => {
 		assert.ok(!html.includes('{{emptyStateText}}'));
 
 		const loadingHtml = getChatWebviewHtml(extensionUri, webview, { allowRawHtml: false, includeIdeContextByDefault: false, initialSessionLoading: true });
-		assert.ok(loadingHtml.includes('window.crustInitialSettings = {"allowRawHtml":false,"includeIdeContextByDefault":false,"initialSessionLoading":true}'));
+		assert.ok(loadingHtml.includes('window.crustInitialSettings = {"allowRawHtml":false,"includeIdeContextByDefault":false,"initialSessionLoading":true,'));
+
+		const remoteHtml = getChatWebviewHtml(extensionUri, webview, { allowRawHtml: false, includeIdeContextByDefault: false, allowRemoteImages: true, cwd: '/repo</script>' });
+		assert.match(remoteHtml, /img-src vscode-resource: data: https:;/);
+		assert.ok(remoteHtml.includes('"cwd":"/repo\\u003c/script>"'));
 		assert.ok(loadingHtml.includes('empty-state loading-session'));
 		assert.ok(loadingHtml.includes('Loading previous session…'));
 	});

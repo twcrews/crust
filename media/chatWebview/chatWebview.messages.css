@@ -142,7 +142,7 @@
 	background: transparent;
 	opacity: 1;
 }
-.reset-checkpoint-button {
+.fork-prompt-button {
 	position: absolute;
 	right: -9px;
 	bottom: -9px;
@@ -164,19 +164,19 @@
 	pointer-events: none;
 	transition: opacity 80ms ease-out, background 80ms ease-out, color 80ms ease-out;
 }
-.user:hover .reset-checkpoint-button,
-.reset-checkpoint-button:focus-visible {
+.user:hover .fork-prompt-button,
+.fork-prompt-button:focus-visible {
 	opacity: 1;
 	pointer-events: auto;
 }
-.reset-checkpoint-button:hover {
+.fork-prompt-button:hover {
 	background:
 		linear-gradient(var(--vscode-list-activeSelectionBackground, var(--vscode-button-secondaryHoverBackground, transparent)), var(--vscode-list-activeSelectionBackground, var(--vscode-button-secondaryHoverBackground, transparent))),
 		var(--vscode-editorWidget-background, var(--vscode-sideBar-background, var(--vscode-button-background)));
 	color: var(--vscode-list-activeSelectionForeground, var(--vscode-editorWidget-foreground, var(--vscode-button-foreground)));
 	opacity: 1 !important;
 }
-.reset-checkpoint-button:focus-visible {
+.fork-prompt-button:focus-visible {
 	outline: 1px solid var(--vscode-focusBorder);
 	outline-offset: 2px;
 }
@@ -222,4 +222,22 @@
 }
 .message.error-message {
 	color: var(--vscode-errorForeground);
+}
+
+.message-images {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-top: 6px;
+}
+.message-images img {
+	max-width: 160px;
+	max-height: 120px;
+	border-radius: 4px;
+	object-fit: contain;
+	background: var(--vscode-editor-background);
+}
+.message-images img.expanded {
+	max-width: 100%;
+	max-height: none;
 }

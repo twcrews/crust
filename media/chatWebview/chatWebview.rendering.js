@@ -25,7 +25,7 @@ function setModels(models, selected) {
 	}
 }
 
-function addMessage(id, role, text, loading, ideContextLabel, slashCommandLabel, secondary, error, compaction, checkpointId) {
+function addMessage(id, role, text, loading, ideContextLabel, slashCommandLabel, secondary, error, compaction, checkpointId, images) {
 	const element = document.createElement("div");
 	element.id = id;
 	element.className = "message " + role + (loading ? " loading" : "") + (secondary ? " secondary" : "") + (error ? " error-message" : "") + (compaction ? " compaction-message" : "");
@@ -34,7 +34,7 @@ function addMessage(id, role, text, loading, ideContextLabel, slashCommandLabel,
 	} else if (role === "assistant" && !loading) {
 		setMarkdownContent(element, text);
 	} else if (role === "user") {
-		renderUserMessage(element, text, ideContextLabel, slashCommandLabel, checkpointId);
+		renderUserMessage(element, text, ideContextLabel, slashCommandLabel, checkpointId, images);
 	} else {
 		element.textContent = text;
 	}
@@ -78,7 +78,7 @@ function getCompactionPreviewText(markdown) {
 	return markdown.replace(/\r\n/g, "\n").split("\n", 1)[0].trim();
 }
 
-function renderUserMessage(element, text, ideContextLabel, slashCommandLabel, checkpointId) {
+function renderUserMessage(element, text, ideContextLabel, slashCommandLabel, checkpointId, images) {
 	if (ideContextLabel) {
 		appendMessageContext(element, ideContextLabel, ideContextLabel, createEyeIcon());
 	}
@@ -93,6 +93,7 @@ function renderUserMessage(element, text, ideContextLabel, slashCommandLabel, ch
 		setMarkdownContent(body, text);
 		element.append(body);
 	}
+	renderMessageImages(element, images);
 
 	const toggle = document.createElement("button");
 	toggle.type = "button";
@@ -110,41 +111,58 @@ function renderUserMessage(element, text, ideContextLabel, slashCommandLabel, ch
 
 	if (checkpointId) {
 		element.dataset.checkpointId = checkpointId;
-		element.append(createResetCheckpointButton(checkpointId));
+	}
+
+	const attachedImages = Array.isArray(images) ? images : [];
+	if (text || attachedImages.length) {
+		element.dataset.forkPrompt = "true";
+		element.dataset.promptText = text;
+		element.append(createForkPromptButton(element, attachedImages));
 	}
 }
 
-function createResetCheckpointButton(checkpointId) {
+function createForkPromptButton(element, images) {
 	const button = document.createElement("button");
 	button.type = "button";
-	button.className = "reset-checkpoint-button";
-	button.title = "Reset code to this point";
-	button.setAttribute("aria-label", "Reset code to this point");
-	button.append(createResetIcon());
+	button.className = "fork-prompt-button";
+	button.title = "Fork from here: open a new tab branching before this prompt";
+	button.setAttribute("aria-label", "Fork conversation from this prompt");
+	button.append(createForkIcon());
 	button.addEventListener("click", (event) => {
 		event.preventDefault();
 		event.stopPropagation();
 		button.blur();
-		vscode.postMessage({ type: "requestResetToCheckpoint", checkpointId });
+		const text = element.dataset.promptText ?? "";
+		const occurrence = Array.from(messagesContent.querySelectorAll('.message.user[data-fork-prompt="true"]'))
+			.filter((candidate) => candidate.dataset.promptText === text)
+			.indexOf(element);
+		vscode.postMessage({ type: "forkFromPrompt", text, occurrence: Math.max(occurrence, 0), images, checkpointId: element.dataset.checkpointId || undefined });
 	});
 	return button;
 }
 
-function createResetIcon() {
+function createForkIcon() {
 	const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
 	svg.setAttribute("aria-hidden", "true");
 	svg.setAttribute("width", "14");
 	svg.setAttribute("height", "14");
 	svg.setAttribute("viewBox", "0 0 16 16");
 	svg.setAttribute("fill", "none");
-
-	const arrow = document.createElementNS("http://www.w3.org/2000/svg", "path");
-	arrow.setAttribute("d", "M5.25 4.25H2.75V1.75M3 4.1A5.75 5.75 0 1 1 2.25 8");
-	arrow.setAttribute("stroke", "currentColor");
-	arrow.setAttribute("stroke-width", "1.5");
-	arrow.setAttribute("stroke-linecap", "round");
-	arrow.setAttribute("stroke-linejoin", "round");
-	svg.append(arrow);
+	for (const [cx, cy] of [[4.5, 3.5], [11.5, 3.5], [4.5, 12.5]]) {
+		const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+		circle.setAttribute("cx", String(cx));
+		circle.setAttribute("cy", String(cy));
+		circle.setAttribute("r", "1.75");
+		circle.setAttribute("stroke", "currentColor");
+		circle.setAttribute("stroke-width", "1.3");
+		svg.append(circle);
+	}
+	const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+	path.setAttribute("d", "M4.5 5.25v5.5M11.5 5.25c0 3-7 2.5-7 5.5");
+	path.setAttribute("stroke", "currentColor");
+	path.setAttribute("stroke-width", "1.3");
+	path.setAttribute("stroke-linecap", "round");
+	svg.append(path);
 	return svg;
 }
 
@@ -309,6 +327,9 @@ function setMarkdownSettings(settings) {
 	if (window.crustMarkdown && typeof window.crustMarkdown.setAllowRawHtml === "function") {
 		window.crustMarkdown.setAllowRawHtml(settings.allowRawHtml === true);
 	}
+	if (window.crustMarkdown && typeof window.crustMarkdown.setAllowRemoteImages === "function") {
+		window.crustMarkdown.setAllowRemoteImages(settings.allowRemoteImages === true);
+	}
 	for (const element of Array.from(document.querySelectorAll("[data-markdown]"))) {
 		renderMarkdown(element, element.dataset.markdown ?? "");
 	}
@@ -340,12 +361,25 @@ function renderPlainMarkdownFallback(element, markdown) {
 }
 
 function enhanceRenderedMarkdown(element) {
+	renderMath(element);
+	enhanceMarkdownImages(element);
 	enhanceTaskListItems(element);
 	wrapCodeBlocks(element);
 	wrapTables(element);
 	hardenLinks(element);
 	convertRenderedFileReferenceLinks(element);
 	linkifyProjectFileReferences(element);
+}
+
+function renderMath(element) {
+	if (!window.crustMarkdown || typeof window.crustMarkdown.renderMath !== "function") {
+		return;
+	}
+	try {
+		window.crustMarkdown.renderMath(element);
+	} catch (error) {
+		logWebview("Failed to render math", { error: String(error) }, "warn");
+	}
 }
 
 function enhanceTaskListItems(element) {
@@ -650,7 +684,7 @@ function linkifyProjectFileReferences(element) {
 	const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT, {
 		acceptNode(node) {
 			const parent = node.parentElement;
-			if (!parent || parent.closest("a, button, textarea, select")) {
+			if (!parent || parent.closest("a, button, textarea, select, .crust-math")) {
 				return NodeFilter.FILTER_REJECT;
 			}
 			PROJECT_FILE_REFERENCE_PATTERN.lastIndex = 0;

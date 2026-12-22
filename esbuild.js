@@ -1,4 +1,6 @@
 const esbuild = require("esbuild");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const production = process.argv.includes('--production');
 const watch = process.argv.includes('--watch');
@@ -59,7 +61,27 @@ async function createWebviewMarkdownContext() {
 	});
 }
 
+/**
+ * Copies the KaTeX stylesheet and its WOFF2 fonts next to the webview markdown bundle.
+ * Only WOFF2 is shipped (supported by every VS Code webview), so the fallback font formats are dropped from the CSS.
+ */
+function copyKatexAssets() {
+	const katexDist = path.join(path.dirname(require.resolve('katex/package.json')), 'dist');
+	const outDir = path.join('media', 'chatWebview', 'generated', 'katex');
+	fs.rmSync(outDir, { recursive: true, force: true });
+	fs.mkdirSync(path.join(outDir, 'fonts'), { recursive: true });
+	const css = fs.readFileSync(path.join(katexDist, 'katex.min.css'), 'utf8')
+		.replace(/,url\(fonts\/[^)]+\.(?:woff|ttf)\) format\("(?:woff|truetype)"\)/g, '');
+	fs.writeFileSync(path.join(outDir, 'katex.min.css'), css);
+	for (const file of fs.readdirSync(path.join(katexDist, 'fonts'))) {
+		if (file.endsWith('.woff2')) {
+			fs.copyFileSync(path.join(katexDist, 'fonts', file), path.join(outDir, 'fonts', file));
+		}
+	}
+}
+
 async function main() {
+	copyKatexAssets();
 	const contexts = await Promise.all([
 		createExtensionContext(),
 		createWebviewMarkdownContext(),

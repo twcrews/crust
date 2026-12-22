@@ -267,3 +267,57 @@ select:hover {
 .error {
 	color: var(--vscode-errorForeground);
 }
+
+.attach-image-button {
+	color: var(--vscode-icon-foreground, var(--vscode-foreground));
+	background: transparent;
+}
+.attach-image-button:hover {
+	background: var(--vscode-toolbar-hoverBackground, rgba(127, 127, 127, 0.15));
+}
+.prompt-images {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	padding: 4px 2px 2px;
+}
+.prompt-images.hidden {
+	display: none;
+}
+.prompt-image {
+	position: relative;
+	width: 56px;
+	height: 56px;
+	border: 1px solid var(--vscode-input-border, var(--vscode-widget-border, rgba(127, 127, 127, 0.35)));
+	border-radius: 6px;
+	overflow: hidden;
+	background: var(--vscode-editor-background);
+}
+.prompt-image img {
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	display: block;
+}
+.prompt-image-remove {
+	position: absolute;
+	top: 2px;
+	right: 2px;
+	width: 18px;
+	min-height: 18px;
+	height: 18px;
+	font-size: 14px;
+	line-height: 1;
+	border-radius: 50%;
+	color: var(--vscode-button-foreground);
+	background: color-mix(in srgb, var(--vscode-editor-background) 30%, black);
+	opacity: 0.85;
+}
+.prompt-image-remove:hover {
+	opacity: 1;
+	background: var(--vscode-errorForeground, #f14c4c);
+}
+.controls.image-drag-over .input-row {
+	border-color: var(--vscode-focusBorder, var(--vscode-button-background));
+	border-style: dashed;
+}
